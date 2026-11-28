@@ -1,2 +1,42 @@
-# market-board
-Market board TV app - online update source (APK + update.json)
+# 菜摊菜牌
+
+面向菜市场摊位的 Android TV 电子菜牌。电视显示菜价和家常菜谱，摊主可用遥控器改价，也可用同一局域网内的手机扫码编辑。应用支持图片与视频轮播。
+
+## 安装和使用
+
+- 从 [GitHub Releases](https://github.com/XiaoHang9527/market-board/releases/latest) 下载 market-board-tv.apk。已安装正式版的电视可通过「管理 → 检查更新」获取新版。
+- 电视与手机接入同一局域网，在电视「管理 → 手机改价」打开二维码。可把手机编辑页存为书签，继续改价、设置售罄、主推菜和今日菜谱。
+- 手机编辑页可上传 JPG、PNG、WebP 图片和 MP4、MOV 等视频。在「轮播列表」勾选要播放的文件。可只播图片，也可和视频混播。单张图片可持续展示，多张图片每张显示 8 秒。
+- 电视首页可以切换菜谱和上传内容。点「全屏」放大播放区域，顶部保留标题、连接状态和时间，底部白底轮播菜价。点「退出全屏」切回分栏。
+- 图片每张最多 20 MB。视频可上传长片，接收原片和转换文件时需要足够的电视空间。轮播库合计 1536 MB，最多保存 12 个文件。视频优先转为最高 1080p，实际输出取决于原片和电视的编解码能力。
+- 手机页「备份与恢复」可以保存菜价备份。图片和视频保存在电视本地。
+
+## 构建
+
+准备 JDK 17、Android SDK Platform 35 和 Android SDK Build-Tools 35.0.0。通过 Android Studio 配置 SDK，或设置 JAVA_HOME 和 ANDROID_HOME。Gradle Wrapper 使用 8.11.1，首次构建会下载依赖。
+
+Windows PowerShell
+
+~~~powershell
+.\gradlew.bat :app:assembleDebug :app:lintDebug
+~~~
+
+macOS 或 Linux
+
+~~~sh
+sh ./gradlew :app:assembleDebug :app:lintDebug
+~~~
+
+调试包位于 app/build/outputs/apk/debug/app-debug.apk。覆盖安装正式版需要相同的签名证书。自行构建正式包时，通过本机环境变量提供 MARKET_BOARD_SIGNING_STORE、MARKET_BOARD_SIGNING_PASSWORD、MARKET_BOARD_SIGNING_ALIAS 和 MARKET_BOARD_SIGNING_KEY_PASSWORD，再运行 :app:assembleRelease。签名凭据应留在本机。
+
+如果需要改用自己的在线更新服务，可用 Gradle 参数 -PUPDATE_MANIFEST_URL=https://example.org/update.json 指定更新清单。正式更新仍会校验安装包长度、SHA-256、包名和签名。
+
+## 源码结构
+
+- app/src/main/java 包含电视界面、菜价数据、手机编辑服务、媒体转码和在线更新。
+- app/src/main/assets 包含手机编辑页脚本、菜谱配图和旧 Android 更新所需的公开根证书。
+- tools/tests 包含菜价和媒体库的回归检查。Windows 上可用已构建的调试包、Android SDK Platform-Tools、已连接的 Android 设备以及一条本地 MP4 运行媒体库测试。
+
+~~~powershell
+.\tools\test-stores.ps1 -Device '<设备序列号>' -SampleVideo '<样片路径>' -VideoOnly
+~~~

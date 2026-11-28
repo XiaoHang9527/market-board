@@ -1,0 +1,14 @@
+.gradle/
+.toolchain/
+**/build/
+.idea/
+*.iml
+local.properties
+signing/
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab
+dist/
+dist-test/

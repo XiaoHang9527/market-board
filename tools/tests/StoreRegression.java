@@ -1,0 +1,226 @@
+package cn.marketboard.tv;
+
+import android.content.SharedPreferences;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+
+/** Runs Android's disk and media APIs in a test folder independent of the installed app. */
+public final class StoreRegression {
+    public static void main(String[] args) throws Exception {
+        File root = new File(args[0]);
+        boolean videoOnly = args.length > 1 && "video".equals(args[1]);
+        if (!videoOnly) testMenu(directory(root, "menus"));
+        testVideos(directory(root, "videos"), new File(root, "sample.mp4"));
+        String menu = videoOnly ? "" : "menu recovery, draft publication, backup/undo, ";
+        System.out.println("PASS: " + menu + "video recovery, quota, upload and removal");
+    }
+
+    private static void testMenu(File root) throws Exception {
+        File file = new File(root, "menu.json");
+        String original = "{\"revision\":7,\"confirmedDate\":\"2026-02-31\",\"items\":["
+                + "{\"name\":\"土豆\",\"price\":\"3.5\",\"unit\":\"斤\"},null,"
+                + "{\"name\":\"损坏\",\"price\":\"x\",\"unit\":\"斤\"},"
+                + "{\"name\":\"青椒\",\"price\":\"4\",\"unit\":\"斤\"}]}";
+        write(file, original);
+        MenuStore recovered = new MenuStore(root);
+        MenuStore.Menu draft = recovered.snapshot();
+        require(draft.items.size() == 2 && !draft.isPublished() && draft.revision > 7, "salvaged draft");
+        require(recovered.recoveryMessage().contains("跳过 2 条"), "recovery details");
+        File originalCopy = recovered.lastDamagedBackup();
+        require(originalCopy != null && originalCopy.length() == original.getBytes(StandardCharsets.UTF_8).length,
+                "original menu evidence");
+        MenuStore store = new MenuStore(root);
+        draft = store.snapshot();
+        require(draft.items.size() == 2 && !store.recoveredFromCorruption(), "durable recovery");
+        MenuStore.Menu published = store.save(draft.revision, draft.items, draft.recipes, true);
+        require(published.isPublished(), "explicit publication");
+        JSONObject historical = new JSONObject(store.backupJson())
+                .put("confirmedDate", "2025-12-31").put("updatedAt", "11:23");
+        MenuStore.Menu imported = store.restore(published.revision, historical.toString());
+        require("2025-12-31".equals(imported.confirmedDate) && "11:23".equals(imported.updatedAt), "backup date");
+        MenuStore.Menu undone = store.undoImport(imported.revision);
+        require(undone.confirmedDate.equals(published.confirmedDate), "undo import");
+        imported = store.restore(undone.revision, historical.put("confirmedDate", "").toString());
+        require(!imported.isPublished() && imported.previous != null, "import draft with prior prices");
+        MenuStore.Menu edited = store.save(imported.revision,
+                Arrays.asList(new MenuStore.Item("土豆", "9", "斤", false), imported.items.get(1)),
+                imported.recipes, false);
+        require(!edited.isPublished() && "3.5".equals(MenuStore.lastPublished(edited).items.get(0).price),
+                "remote edit must leave the imported draft unpublished");
+        try {
+            store.save(imported.revision, edited.items, edited.recipes, true);
+            throw new AssertionError("Stale menu revision accepted");
+        } catch (MenuStore.Conflict expected) {
+            // Only the current draft can be published.
+        }
+        published = store.save(edited.revision, edited.items, edited.recipes, true);
+        require("9".equals(MenuStore.lastPublished(published).items.get(0).price), "published edited price");
+        write(file, "{");
+        MenuStore fallback = new MenuStore(root);
+        require(!fallback.snapshot().isPublished() && fallback.recoveredFromCorruption()
+                && originalCopy.isFile() && !originalCopy.equals(fallback.lastDamagedBackup()), "isolated fallback copies");
+        JSONObject previous = new JSONObject().put("date", "2025-12-31")
+                .put("items", new JSONArray().put(new JSONObject().put("name", "土豆")
+                        .put("price", "3.5").put("unit", "斤")).put(JSONObject.NULL));
+        write(file, new JSONObject().put("revision", 18).put("items", new JSONArray().put(JSONObject.NULL))
+                .put("previous", previous).toString());
+        MenuStore.Menu recoveredPrevious = new MenuStore(root).snapshot();
+        require(!recoveredPrevious.isPublished() && recoveredPrevious.previous == null
+                && recoveredPrevious.items.size() == 1 && recoveredPrevious.items.get(0).name.equals("土豆"),
+                "salvage damaged history as a draft without showing it to customers");
+        require(DailyMenu.batch("2026-02-31") == 0 && DailyMenu.batch("2026-02-28") > 0, "strict menu dates");
+    }
+
+    private static void testVideos(File root, File sample) throws Exception {
+        File media = directory(root, "board-media");
+        String first = "00000000000000000000000000000001";
+        String second = "00000000000000000000000000000002";
+        String orphan = "00000000000000000000000000000003";
+        write(clipFile(media, first), "first");
+        write(clipFile(media, second), "second");
+        write(clipFile(media, orphan), "unlisted");
+        JSONArray rows = new JSONArray().put(clip(first, "原题一", false))
+                .put(clip("invalid", "坏记录", true)).put(clip(second, "原题二", true))
+                .put(clip(first, "重复", true));
+        write(new File(media, "library.json"), new JSONObject().put("revision", 8).put("clips", rows).toString());
+        VideoStore store = videoStore(root);
+        VideoStore.State state = store.snapshot();
+        require(state.recovered && state.revision > 8 && state.clips.size() == 2, "local repair of video index");
+        require("原题一".equals(state.clips.get(0).title) && state.playlist.size() == 1
+                && state.playlist.get(0).id.equals(second), "preserved titles and selection");
+        require(clipFile(media, orphan).isFile(), "unlisted file preserved");
+        File broken = new File(root, "broken.mp4");
+        write(broken, "invalid video contents");
+        try (FileInputStream input = new FileInputStream(broken)) {
+            store.receive(input, broken.length(), "broken.mp4", null, () -> true);
+            throw new AssertionError("Invalid video accepted");
+        } catch (VideoStore.Rejected expected) {
+            require(store.snapshot().revision == state.revision && !new File(media, "incoming.part").exists(),
+                    "invalid upload leaves the library unchanged and cleans up staging");
+        }
+        String uploadId = "00000000000000000000000000000004";
+        require(!store.hasUpload(uploadId), "unknown upload ID");
+        store.recordPlaybackError(state.generation, second, "测试视频失败");
+        require(store.snapshot().failed, "only selected video failed");
+        try (FileInputStream input = new FileInputStream(sample)) {
+            require(store.receive(input, sample.length(), "test.mp4", uploadId, () -> true), "first upload saved");
+        }
+        state = store.snapshot();
+        require(state.failed && state.playbackErrors.containsKey(second), "new upload preserves a known failure");
+        VideoStore restarted = videoStore(root);
+        state = restarted.snapshot();
+        require(restarted.hasUpload(uploadId), "a persisted upload can be confirmed after restart");
+        try (FileInputStream input = new FileInputStream(sample)) {
+            require(!restarted.receive(input, sample.length(), "test.mp4", uploadId, () -> true)
+                    && input.read() == -1, "a replay consumes the request and returns the saved result after restart");
+        }
+        require(restarted.snapshot().revision == state.revision && restarted.snapshot().clips.size() == 3,
+                "a replay does not mutate the library");
+        VideoStore.Clip uploaded = state.clips.get(2);
+        require(uploaded.title.equals("test.mp4") && uploaded.isIntact() && uploaded.durationUs > 0,
+                "uploaded video persisted with size and duration");
+        checkConvertedVideo(sample, uploaded.file);
+        require(!uploaded.selected, "upload keeps a custom playlist");
+        restarted.saveSelection(state.revision, Collections.singletonList(uploaded.id));
+        state = restarted.snapshot();
+        restarted.remove(state.revision, first);
+        require(!clipFile(media, first).exists() && videoStore(root).snapshot().playlist.get(0).id.equals(uploaded.id),
+                "remove preserves saved selection");
+        write(uploaded.file, "short");
+        require(videoStore(root).snapshot().clips.size() == 1, "detect truncated video");
+
+        File quotaRoot = directory(root, "quota");
+        File quotaMedia = directory(quotaRoot, "board-media");
+        for (int index = 1; index <= 3; index++) {
+            try (RandomAccessFile file = new RandomAccessFile(clipFile(quotaMedia, String.format("%032x", index)), "rw")) {
+                file.setLength(VideoStore.LIBRARY_LIMIT_BYTES / 3);
+            }
+        }
+        VideoStore quota = videoStore(quotaRoot);
+        try {
+            quota.receive(null, 1, "blocked.mp4", null, () -> true);
+            throw new AssertionError("Over-quota upload accepted");
+        } catch (VideoStore.Rejected expected) {
+            require(expected.getMessage().contains("容量已满"), "total quota message");
+        }
+    }
+
+    private static void checkConvertedVideo(File source, File converted) throws Exception {
+        MediaExtractor input = new MediaExtractor();
+        MediaExtractor output = new MediaExtractor();
+        try {
+            input.setDataSource(source.getPath());
+            output.setDataSource(converted.getPath());
+            boolean hasSourceAudio = false;
+            for (int i = 0; i < input.getTrackCount(); i++) {
+                hasSourceAudio |= input.getTrackFormat(i).getString(MediaFormat.KEY_MIME).startsWith("audio/");
+            }
+            boolean hasVideo = false;
+            boolean hasAac = false;
+            for (int i = 0; i < output.getTrackCount(); i++) {
+                MediaFormat format = output.getTrackFormat(i);
+                String mime = format.getString(MediaFormat.KEY_MIME);
+                if ("video/avc".equals(mime)) {
+                    hasVideo = true;
+                    require(LegacyVideoTranscoder.isFullHdBounded(format.getInteger(MediaFormat.KEY_WIDTH),
+                            format.getInteger(MediaFormat.KEY_HEIGHT)), "converted video size");
+                } else if ("audio/mp4a-latm".equals(mime)) {
+                    hasAac = true;
+                }
+            }
+            require(hasVideo, "converted file has H.264 video");
+            require(hasSourceAudio == hasAac, "converted file preserves audio as AAC when present");
+        } finally {
+            input.release();
+            output.release();
+        }
+    }
+
+    private static VideoStore videoStore(File root) throws Exception {
+        SharedPreferences prefs = (SharedPreferences) Proxy.newProxyInstance(SharedPreferences.class.getClassLoader(),
+                new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> {
+                    if ("getBoolean".equals(method.getName()) && "video_mode".equals(args[0])) return true;
+                    if ("getBoolean".equals(method.getName()) || "getInt".equals(method.getName())) return args[1];
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        Constructor<VideoStore> constructor = VideoStore.class.getDeclaredConstructor(File.class, SharedPreferences.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(root, prefs);
+    }
+
+    private static JSONObject clip(String id, String title, boolean selected) throws Exception {
+        return new JSONObject().put("id", id).put("title", title).put("selected", selected);
+    }
+
+    private static File clipFile(File directory, String id) {
+        return new File(directory, "clip-" + id + ".mp4");
+    }
+
+    private static File directory(File root, String name) {
+        File file = new File(root, name);
+        require(file.mkdir(), "create " + name);
+        return file;
+    }
+
+    private static void write(File file, String text) throws Exception {
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void require(boolean condition, String label) {
+        if (!condition) throw new AssertionError(label);
+    }
+}
