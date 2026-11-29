@@ -21,14 +21,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
-import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.RelativeSizeSpan;
-import android.text.style.StyleSpan;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.LruCache;
@@ -81,6 +78,7 @@ public final class BoardActivity extends Activity {
     private static final long RECIPE_INTERVAL_MS = 12_000;
     private static final long PRICE_INTERVAL_MS = 10_000;
     private static final long TICKER_INTERVAL_MS = 6_000;
+    private static final long BACK_EXIT_INTERVAL_MS = 2_000;
     private static final int TICKER_ITEMS_PER_PAGE = 3;
     private static final int TICKER_HEIGHT = 96;
     private static final int HEADER_HEIGHT = 74;
@@ -143,6 +141,7 @@ public final class BoardActivity extends Activity {
     private FrameLayout videoFrame;
     private LinearLayout fullscreenBottom;
     private LinearLayout priceTicker;
+    private TextView fullscreenPriceTime;
     private Button playbackButton;
     private Button fullscreenPlaybackButton;
     private Button fullscreenManageButton;
@@ -160,6 +159,7 @@ public final class BoardActivity extends Activity {
     private int playingNumber;
     private int playlistSize;
     private boolean loopVideo;
+    private boolean retryingVideo;
     private final Runnable videoStartupTimeout = () -> finishClip(videoToken, "等候轮播画面超时。");
     private ImageView recipePhoto;
     private TextView dishName;
@@ -177,6 +177,7 @@ public final class BoardActivity extends Activity {
     private PricePages pricePages;
     private MenuStore.Published displayedPrices;
     private boolean boardVisible;
+    private long backExitDeadline;
     private float scale;
     private String displayedDay;
     private String bookmarkKey;
@@ -191,15 +192,14 @@ public final class BoardActivity extends Activity {
     private long linkSyncedUntil;
     private boolean checkingUpdate;
     private AlertDialog updateCheckDialog;
-    private volatile boolean updateCancelled;
+    private UpdateManager.DownloadControl updateDownload;
+    private boolean downloadReadyWhilePaused;
     private boolean awaitingInstallPermission;
     private boolean resumeDownloadAfterPermission;
     private UpdateManager.Manifest pendingUpdate;
     private File pendingApk;
     private File pendingInstallApk;
     private AlertDialog updateProgressDialog;
-    private ProgressBar updateProgressBar;
-    private TextView updateProgressText;
     private final Runnable hideSyncBanner = () -> {
         if (syncBanner == null) {
             return;
@@ -220,6 +220,7 @@ public final class BoardActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         enterFullScreen();
         try {
+            VideoStore.recoverMigration(this);
             store = new MenuStore(getFilesDir());
             if (store.recoveredFromCorruption()) {
                 toast(store.recoveryMessage());
@@ -264,6 +265,10 @@ public final class BoardActivity extends Activity {
                     toast("还没允许「安装未知应用」，允许后才能继续更新。");
                 }
             }
+            if (downloadReadyWhilePaused) {
+                downloadReadyWhilePaused = false;
+                showReadyToInstall(pendingApk);
+            }
             maybeCheckForUpdate();
             handler.postDelayed(checkBoard, 5000);
         }
@@ -299,6 +304,7 @@ public final class BoardActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (updateDownload != null) cancelDownload(updateDownload);
         handler.removeCallbacks(closeIdlePhoneEditor);
         imageLoader.shutdownNow();
         closePhoneEditor();
@@ -312,6 +318,7 @@ public final class BoardActivity extends Activity {
             enterFullScreen();
             resumeRotation();
         } else {
+            backExitDeadline = 0;
             pauseRotation();
         }
     }
@@ -335,19 +342,16 @@ public final class BoardActivity extends Activity {
         if (imageReady) scheduleImageRotation(videos.snapshot());
     }
 
-    private long lastBackPress;
-
-    /** 全屏主画面保留布局，分栏时连按两次返回才退出菜牌。 */
+    /** 两种布局都在连按两次返回时退出，单按只提示。 */
     @Override
     public void onBackPressed() {
-        if (fullscreenLayout) return;
-        long now = System.currentTimeMillis();
-        if (now - lastBackPress < 2000) {
-            lastBackPress = 0;
+        long now = SystemClock.uptimeMillis();
+        if (now < backExitDeadline) {
+            backExitDeadline = 0;
             super.onBackPressed();
             return;
         }
-        lastBackPress = now;
+        backExitDeadline = now + BACK_EXIT_INTERVAL_MS;
         toast("再按一次返回退出菜牌");
     }
 
@@ -372,6 +376,11 @@ public final class BoardActivity extends Activity {
         TextView tagline = text("今日鲜价 · 现摘现卖", 24, MUTED, false);
         tagline.setPadding(px(18), 0, 0, 0);
         top.addView(tagline);
+        fullscreenPriceTime = text("", 22, PAPER, false);
+        fullscreenPriceTime.setPadding(px(22), 0, 0, 0);
+        fullscreenPriceTime.setSingleLine();
+        fullscreenPriceTime.setVisibility(View.GONE);
+        top.addView(fullscreenPriceTime);
         top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         linkChip = row();
         linkChip.setGravity(Gravity.CENTER_VERTICAL);
@@ -611,7 +620,7 @@ public final class BoardActivity extends Activity {
         if (fullscreenLayout == fullscreen) return;
         boolean layoutButtonFocused = (fullscreen ? enterFullscreenButton : leaveFullscreenButton).isFocused();
         fullscreenLayout = fullscreen;
-        lastBackPress = 0;
+        backExitDeadline = 0;
         regularBoard.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
         fullscreenBottom.setVisibility(fullscreen ? View.VISIBLE : View.GONE);
         FrameLayout.LayoutParams headerArea = (FrameLayout.LayoutParams) boardHeader.getLayoutParams();
@@ -642,6 +651,7 @@ public final class BoardActivity extends Activity {
             (layoutButtonFocused ? leaveFullscreenButton : fullscreenManageButton).requestFocus();
             syncBanner.setVisibility(View.GONE);
         } else {
+            fullscreenPriceTime.setVisibility(View.GONE);
             (layoutButtonFocused ? enterFullscreenButton : manageButton).requestFocus();
         }
         schedulePricePage();
@@ -765,9 +775,15 @@ public final class BoardActivity extends Activity {
     private void renderPriceTicker() {
         priceTicker.removeAllViews();
         if (displayedPrices == null || displayedPrices.items.isEmpty()) {
+            fullscreenPriceTime.setVisibility(View.GONE);
             priceTicker.addView(text("今日菜价待更新 · 请向摊主询价", 30, INK, false));
             return;
         }
+
+        String time = displayedPrices.updatedAt;
+        fullscreenPriceTime.setText("菜价更新 · " + displayedPrices.date
+                + (time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]") ? " " + time : ""));
+        fullscreenPriceTime.setVisibility(View.VISIBLE);
 
         List<MenuStore.Item> items = displayedPrices.items;
         int pages = tickerPageCount();
@@ -780,24 +796,27 @@ public final class BoardActivity extends Activity {
                 priceTicker.addView(separator, new LinearLayout.LayoutParams(px(2), px(36)));
             }
             MenuStore.Item item = items.get(index);
-            TextView cell = text("", 30, INK, false);
-            cell.setGravity(Gravity.CENTER);
-            cell.setSingleLine();
-            cell.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout cell = row();
+            cell.setGravity(Gravity.CENTER_VERTICAL);
             cell.setPadding(px(12), 0, px(12), 0);
+            TextView name = text(item.name, 30, INK, false);
+            name.setSingleLine();
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            cell.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
 
-            SpannableStringBuilder label = new SpannableStringBuilder(item.name).append("  ");
-            int priceStart = label.length();
-            label.append(item.soldOut ? "售罄" : item.price);
-            int priceEnd = label.length();
-            label.setSpan(new StyleSpan(Typeface.BOLD), priceStart, priceEnd, 0);
-            label.setSpan(new ForegroundColorSpan(item.soldOut ? ORANGE : INK), priceStart, priceEnd, 0);
+            TextView price = text(item.soldOut ? "售罄" : item.price,
+                    item.soldOut ? 30 : 38, item.soldOut ? ORANGE : INK, true);
+            price.setSingleLine();
+            LinearLayout.LayoutParams priceArea = new LinearLayout.LayoutParams(-2, -2);
+            priceArea.setMarginStart(px(10));
+            cell.addView(price, priceArea);
             if (!item.soldOut) {
-                label.setSpan(new RelativeSizeSpan(1.25f), priceStart, priceEnd, 0);
-                label.append(" 元/").append(item.unit);
-                label.setSpan(new RelativeSizeSpan(0.8f), priceEnd, label.length(), 0);
+                TextView unit = text("元/" + item.unit, 24, INK, false);
+                unit.setSingleLine();
+                LinearLayout.LayoutParams unitArea = new LinearLayout.LayoutParams(-2, -2);
+                unitArea.setMarginStart(px(6));
+                cell.addView(unit, unitArea);
             }
-            cell.setText(label);
             priceTicker.addView(cell, new LinearLayout.LayoutParams(0, -1, 1f));
         }
         fadeIn(priceTicker);
@@ -933,15 +952,16 @@ public final class BoardActivity extends Activity {
                     videos.recordPlaybackError(state.generation, clip.id, "电视上的文件不完整。");
                     continue;
                 }
-                startClip(clip);
+                startClip(clip, false);
                 return;
             }
         }
         refreshAfterVideoErrors(videos.snapshot());
     }
 
-    private void startClip(VideoStore.Clip clip) {
+    private void startClip(VideoStore.Clip clip, boolean retry) {
         stopBoardVideo();
+        retryingVideo = retry;
         handler.removeCallbacks(advanceRecipe);
         recipePhotoFrame.setVisibility(View.GONE);
         videoFrame.setVisibility(View.VISIBLE);
@@ -1062,6 +1082,12 @@ public final class BoardActivity extends Activity {
             return;
         }
         if (reason != null) {
+            VideoStore.Clip clip = state.playlist.get(index);
+            if (!retryingVideo && !clip.image && clip.isIntact()) {
+                Log.w("MarketBoardVideo", "Retrying video after playback failure: " + reason);
+                startClip(clip, true);
+                return;
+            }
             videos.recordPlaybackError(state.generation, playingClip, reason);
             state = videos.snapshot();
             index = state.playlistIndex(playingClip);
@@ -1565,10 +1591,11 @@ public final class BoardActivity extends Activity {
     private void openBackupHelp() {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("备份与恢复")
-                .setMessage("手机连上同一局域网后，打开「手机改价」页面，最下方有「备份与恢复」：\n\n"
-                        + "· 下载备份：把菜价、菜谱和更新时间存成 JSON 文件。\n"
-                        + "· 恢复备份：把备份内容粘贴回去，确认后写入电视。\n"
-                        + "· 导入后如果还没保存其他改动，可以选择「撤销本次导入」。\n\n"
+                .setMessage("手机连上同一局域网后，打开「手机改价」，滑到最下方的「备份与恢复」。\n\n"
+                        + "· 菜价备份用 JSON，包含菜价、菜谱和更新时间。恢复时粘贴备份内容。"
+                        + "导入后还没保存其他改动时，可以撤销。\n"
+                        + "· 完整备份用 ZIP，也包含上传的图片、视频和轮播设置。"
+                        + "恢复时选择 ZIP 确认，成功后会替换当前内容。\n\n"
                         + "重装或换电视之前，先做一次备份。")
                 .setNegativeButton("返回", null)
                 .setPositiveButton("打开手机改价", (dialogInterface, which) -> openPhoneEditor())
@@ -1701,66 +1728,76 @@ public final class BoardActivity extends Activity {
     }
 
     private void startDownload(UpdateManager.Manifest manifest) {
+        if (updateDownload != null) {
+            toast(updateDownload.isCancelled() ? "正在停止上次下载，请稍候。" : "正在下载更新。");
+            return;
+        }
         resumeDownloadAfterPermission = false;
-        cleanUpdateCache();
         if (!hasInstallPermission()) {
             pendingUpdate = manifest;
             resumeDownloadAfterPermission = true;
             askInstallPermission(manifest);
             return;
         }
-        updateCancelled = false;
+        cleanUpdateCache();
+        UpdateManager.DownloadControl task = new UpdateManager.DownloadControl();
+        updateDownload = task;
         LinearLayout content = column();
         content.setPadding(px(46), px(18), px(46), px(4));
-        updateProgressText = text("正在下载 v" + manifest.versionName + "…", 24, PAPER, false);
-        content.addView(updateProgressText, new LinearLayout.LayoutParams(-1, -2));
-        updateProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        updateProgressBar.setMax(100);
-        updateProgressBar.setProgress(0);
+        TextView progressText = text("正在下载 v" + manifest.versionName + "…", 24, PAPER, false);
+        content.addView(progressText, new LinearLayout.LayoutParams(-1, -2));
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
         LinearLayout.LayoutParams barArea = new LinearLayout.LayoutParams(-1, px(40));
         barArea.topMargin = px(14);
-        content.addView(updateProgressBar, barArea);
+        content.addView(progressBar, barArea);
         updateProgressDialog = new AlertDialog.Builder(this)
                 .setTitle("下载更新")
                 .setView(content)
-                .setNegativeButton("取消", (dialogInterface, which) -> updateCancelled = true)
+                .setNegativeButton("取消", (dialogInterface, which) -> cancelDownload(task))
                 .create();
-        updateProgressDialog.setOnCancelListener(dialogInterface -> updateCancelled = true);
+        updateProgressDialog.setOnCancelListener(dialogInterface -> cancelDownload(task));
         present(updateProgressDialog);
         new Thread(() -> {
             try {
                 File apk = UpdateManager.download(manifest, new File(getCacheDir(), "updates"),
                         percent -> handler.post(() -> {
-                            if (updateProgressBar != null) {
-                                updateProgressBar.setProgress(percent);
-                            }
-                            if (updateProgressText != null) {
-                                updateProgressText.setText("正在下载 v"
-                                        + manifest.versionName + "… " + percent + "%");
-                            }
-                        }),
-                        () -> updateCancelled);
-                handler.post(() -> {
-                    dismissDownloadDialog();
-                    if (updateCancelled) {
-                        apk.delete();
-                    } else {
-                        onApkDownloaded(apk, manifest);
-                    }
-                });
+                            if (updateDownload != task || task.isCancelled()) return;
+                            progressBar.setProgress(percent);
+                            progressText.setText("正在下载 v" + manifest.versionName + "… " + percent + "%");
+                        }), task);
+                handler.post(() -> finishDownload(task, manifest, apk));
             } catch (UpdateManager.CancelledException cancelled) {
-                handler.post(() -> {
-                    dismissDownloadDialog();
-                    toast("已取消下载");
-                });
+                handler.post(() -> finishDownload(task, manifest, null));
             } catch (Exception error) {
                 Log.w("MarketBoardUpdate", "Download failed", error);
-                handler.post(() -> {
-                    dismissDownloadDialog();
-                    toast("下载失败，请检查电视网络后重试。");
-                });
+                handler.post(() -> finishDownload(task, manifest, null));
             }
         }, "update-download").start();
+    }
+
+    private void cancelDownload(UpdateManager.DownloadControl task) {
+        if (updateDownload == task) {
+            task.cancel();
+            dismissDownloadDialog();
+        }
+    }
+
+    private void finishDownload(UpdateManager.DownloadControl task, UpdateManager.Manifest manifest, File apk) {
+        if (updateDownload != task || isFinishing() || isDestroyed()) {
+            if (apk != null) apk.delete();
+            return;
+        }
+        updateDownload = null;
+        dismissDownloadDialog();
+        if (task.isCancelled()) {
+            if (apk != null) apk.delete();
+            if (boardVisible) toast("已取消下载");
+        } else if (apk != null) {
+            onApkDownloaded(apk, manifest);
+        } else if (boardVisible) {
+            toast("下载失败，请检查电视网络后重试。");
+        }
     }
 
     /** 下载前清掉缓存和旧版安装器传递目录里的旧安装包。 */
@@ -1801,7 +1838,11 @@ public final class BoardActivity extends Activity {
             askInstallPermission(manifest);
             return;
         }
-        showReadyToInstall(apk);
+        if (boardVisible) {
+            showReadyToInstall(apk);
+        } else {
+            downloadReadyWhilePaused = true;
+        }
     }
 
     private void showReadyToInstall(File apk) {
@@ -1941,8 +1982,6 @@ public final class BoardActivity extends Activity {
     private void dismissDownloadDialog() {
         dismissDialog(updateProgressDialog);
         updateProgressDialog = null;
-        updateProgressBar = null;
-        updateProgressText = null;
     }
 
     private void dismissDialog(AlertDialog dialog) {

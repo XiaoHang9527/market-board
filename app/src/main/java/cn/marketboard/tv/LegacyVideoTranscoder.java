@@ -39,8 +39,7 @@ final class LegacyVideoTranscoder {
     private static final int MAX_OUTPUT_LONG_EDGE = 1920;
     private static final int MAX_OUTPUT_SHORT_EDGE = 1080;
     static final long STALL_TIMEOUT_MS = 12_000L;
-    private static final int FRAME_RATE = 30;
-    private static final long FRAME_INTERVAL_US = 33_000;
+
     private static final int FULL_HD_BIT_RATE = 8_000_000;
     private static final int COMPATIBILITY_BIT_RATE = 1_800_000;
     private static final int MACROBLOCK_ALIGNMENT = 16;
@@ -160,7 +159,10 @@ final class LegacyVideoTranscoder {
             MediaFormat format = MediaFormat.createVideoFormat(AVC, outputWidth, outputHeight);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+            int declaredFrameRate = input.containsKey(MediaFormat.KEY_FRAME_RATE)
+                    ? input.getInteger(MediaFormat.KEY_FRAME_RATE) : 0;
+            VideoFrameSelection selection = new VideoFrameSelection(declaredFrameRate);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, selection.frameRate);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             boolean legacySoftware = software && Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
             encoder = configureVideoEncoder(format, software);
@@ -181,11 +183,13 @@ final class LegacyVideoTranscoder {
             if (rotation == 90 || rotation == 180 || rotation == 270) muxer.setOrientationHint(rotation);
             int outAudio = audio < 0 ? -1 : muxer.addTrack(audioExtractor.getTrackFormat(audio));
             if (fallback == null) extractor.selectTrack(video);
-            int frames = encode(extractor, fallback, decoder, encoder, renderer, muxer, active);
+            int frames = encode(extractor, fallback, decoder, encoder, renderer, muxer, active, selection);
             if (outAudio >= 0) copyAudio(audioExtractor, audio, muxer, outAudio, audioStartUs, active);
             muxer.stop();
             Log.i(TAG, "Video conversion completed: " + width + "x" + height + " " + mime + " → " + outputWidth + "x" + outputHeight
-                    + ", " + frames + " frames, requested bitrate=" + format.getInteger(MediaFormat.KEY_BIT_RATE) + ", AAC=" + (outAudio >= 0) + ", encoder=" + encoder.getName());
+                    + ", " + frames + " frames, target fps=" + selection.frameRate
+                    + ", requested bitrate=" + format.getInteger(MediaFormat.KEY_BIT_RATE)
+                    + ", AAC=" + (outAudio >= 0) + ", encoder=" + encoder.getName());
         } finally {
             releaseCodec(decoder);
             releaseCodec(encoder);
@@ -247,8 +251,8 @@ final class LegacyVideoTranscoder {
     }
 
     private static int encode(MediaExtractor extractor, Mp4TrackSource fallback, MediaCodec decoder, MediaCodec encoder,
-                              FrameRenderer renderer, MediaMuxer muxer, VideoStore.Active active)
-            throws IOException {
+                              FrameRenderer renderer, MediaMuxer muxer, VideoStore.Active active,
+                              VideoFrameSelection selection) throws IOException {
         MediaCodec.BufferInfo decoded = new MediaCodec.BufferInfo();
         MediaCodec.BufferInfo encoded = new MediaCodec.BufferInfo();
         boolean inputEnded = false;
@@ -257,7 +261,6 @@ final class LegacyVideoTranscoder {
         int outVideo = -1;
         int frames = 0;
         long lastInputUs = -1;
-        long lastRenderedUs = -FRAME_INTERVAL_US;
         long lastEncodedUs = -1;
         long lastProgress = SystemClock.elapsedRealtime();
 
@@ -281,7 +284,7 @@ final class LegacyVideoTranscoder {
                         buffer.position(encoded.offset);
                         buffer.limit(encoded.offset + encoded.size);
                         muxer.writeSampleData(outVideo, buffer, encoded);
-                        lastEncodedUs = encoded.presentationTimeUs;
+                        lastEncodedUs = Math.max(lastEncodedUs, encoded.presentationTimeUs);
                         frames++;
                         lastProgress = SystemClock.elapsedRealtime();
                     }
@@ -311,12 +314,9 @@ final class LegacyVideoTranscoder {
                 if (decodedIndex >= 0) {
                     lastProgress = SystemClock.elapsedRealtime();
                     long timestamp = decoded.presentationTimeUs;
-                    boolean render = decoded.size > 0 && timestamp - lastRenderedUs >= FRAME_INTERVAL_US;
+                    boolean render = decoded.size > 0 && selection.keep(timestamp);
                     decoder.releaseOutputBuffer(decodedIndex, render);
-                    if (render) {
-                        renderer.draw(timestamp);
-                        lastRenderedUs = timestamp;
-                    }
+                    if (render) renderer.draw(timestamp);
                     decoderEnded = (decoded.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     if (decoderEnded) encoder.signalEndOfInputStream();
                 }

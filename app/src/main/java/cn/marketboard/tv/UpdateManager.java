@@ -66,8 +66,37 @@ final class UpdateManager {
         void onProgress(int percent);
     }
 
-    interface CancelSignal {
-        boolean isCancelled();
+    static final class DownloadControl {
+        private volatile boolean cancelled;
+        private HttpURLConnection connection;
+
+        boolean isCancelled() {
+            return cancelled;
+        }
+
+        void checkCancelled() throws CancelledException {
+            if (cancelled) throw new CancelledException();
+        }
+
+        synchronized void attach(HttpURLConnection current) throws CancelledException {
+            checkCancelled();
+            connection = current;
+        }
+
+        synchronized void detach() {
+            connection = null;
+        }
+
+        void cancel() {
+            HttpURLConnection current;
+            synchronized (this) {
+                if (cancelled) return;
+                cancelled = true;
+                current = connection;
+            }
+            // The network stack may block while disconnecting.
+            if (current != null) new Thread(current::disconnect, "update-cancel").start();
+        }
     }
 
     static final class Manifest {
@@ -162,74 +191,76 @@ final class UpdateManager {
     }
 
     static File download(Manifest manifest, File directory, ProgressListener listener,
-                         CancelSignal cancel) throws IOException, UpdateException, CancelledException {
-        if (!directory.exists() && !directory.mkdirs()) {
+                         DownloadControl task) throws IOException, UpdateException, CancelledException {
+        task.checkCancelled();
+        if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("无法创建下载目录");
         }
-        File target = new File(directory, "market-board-" + manifest.versionCode + ".apk");
-        File part = new File(directory, target.getName() + ".part");
+        File part = File.createTempFile("market-board-" + manifest.versionCode + "-", ".apk.part", directory);
+        String filename = part.getName();
+        File target = new File(directory, filename.substring(0, filename.length() - ".part".length()));
         IOException lastError = null;
         UpdateException lastVerify = null;
         int index = 0;
-        // 直连超时就换镜像再下一遍；下载完整后仍然按清单校验，校验不过的文件不会留下。
-        for (String url : candidates(manifest.apkUrl)) {
-            try {
-                downloadTo(url, part, manifest.size, listener, cancel, index > 0);
-                verifyPart(part, manifest);
-                if (target.exists() && !target.delete()) {
-                    part.delete();
-                    throw new IOException("无法覆盖旧安装包");
+        try {
+            for (String url : candidates(manifest.apkUrl)) {
+                task.checkCancelled();
+                try {
+                    downloadTo(url, part, manifest.size, listener, task, index > 0);
+                    task.checkCancelled();
+                    verifyPart(part, manifest);
+                    task.checkCancelled();
+                    if (!part.renameTo(target)) throw new IOException("无法保存安装包");
+                    return target;
+                } catch (UpdateException error) {
+                    task.checkCancelled();
+                    lastVerify = error;
+                    Log.w(TAG, "Download verify failed on source " + index, error);
+                } catch (IOException error) {
+                    task.checkCancelled();
+                    lastError = error;
+                    Log.w(TAG, "Download failed on source " + index, error);
                 }
-                if (!part.renameTo(target)) {
-                    part.delete();
-                    throw new IOException("无法保存安装包");
-                }
-                return target;
-            } catch (CancelledException cancelled) {
-                part.delete();
-                throw cancelled;
-            } catch (UpdateException error) {
-                lastVerify = error;
-                part.delete();
-                Log.w(TAG, "Download verify failed on " + (index > 0 ? "mirror " : "direct "), error);
-            } catch (IOException error) {
-                lastError = error;
-                part.delete();
-                Log.w(TAG, "Download failed on " + (index > 0 ? "mirror " : "direct "), error);
+                index++;
             }
-            index++;
+            if (lastVerify != null) throw lastVerify;
+            throw lastError != null ? lastError : new IOException("下载失败");
+        } finally {
+            part.delete();
         }
-        if (lastVerify != null) {
-            throw lastVerify;
-        }
-        throw lastError != null ? lastError : new IOException("下载失败");
     }
 
     private static void downloadTo(String url, File part, long expectedSize,
-                                   ProgressListener listener, CancelSignal cancel, boolean mirror)
+                                   ProgressListener listener, DownloadControl task, boolean mirror)
             throws IOException, CancelledException, UpdateException {
         HttpURLConnection connection = open(url, false, mirror);
-        try (InputStream input = connection.getInputStream();
-             FileOutputStream output = new FileOutputStream(part)) {
-            byte[] buffer = new byte[16 * 1024];
-            long done = 0;
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                if (cancel != null && cancel.isCancelled()) {
-                    throw new CancelledException();
+        try {
+            task.attach(connection);
+            task.checkCancelled();
+            requireSuccess(connection);
+            task.checkCancelled();
+            try (InputStream input = connection.getInputStream();
+                 FileOutputStream output = new FileOutputStream(part)) {
+                byte[] buffer = new byte[16 * 1024];
+                long done = 0;
+                int displayedPercent = -1;
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    task.checkCancelled();
+                    if (read > expectedSize - done) throw new UpdateException("安装包大小不符");
+                    output.write(buffer, 0, read);
+                    done += read;
+                    int percent = (int) (done * 100 / expectedSize);
+                    if (listener != null && percent != displayedPercent) {
+                        displayedPercent = percent;
+                        listener.onProgress(percent);
+                    }
                 }
-                if (read > expectedSize - done) {
-                    throw new UpdateException("安装包大小不符");
-                }
-                output.write(buffer, 0, read);
-                done += read;
-                if (listener != null) {
-                    int percent = (int) Math.min(100, done * 100 / expectedSize);
-                    listener.onProgress(percent);
-                }
+                task.checkCancelled();
+                output.getFD().sync();
             }
-            output.getFD().sync();
         } finally {
+            task.detach();
             connection.disconnect();
         }
     }
@@ -315,17 +346,20 @@ final class UpdateManager {
 
     private static String readText(String url, boolean mirror) throws IOException, UpdateException, CancelledException {
         HttpURLConnection connection = open(url, true, mirror);
-        try (InputStream input = connection.getInputStream()) {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                bytes.write(buffer, 0, read);
-                if (bytes.size() > MAX_MANIFEST_BYTES) {
-                    throw new UpdateException("版本清单过大");
+        try {
+            requireSuccess(connection);
+            try (InputStream input = connection.getInputStream()) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    bytes.write(buffer, 0, read);
+                    if (bytes.size() > MAX_MANIFEST_BYTES) {
+                        throw new UpdateException("版本清单过大");
+                    }
                 }
+                return bytes.toString("UTF-8");
             }
-            return bytes.toString("UTF-8");
         } finally {
             connection.disconnect();
         }
@@ -347,12 +381,12 @@ final class UpdateManager {
                 ((HttpsURLConnection) connection).setSSLSocketFactory(factory);
             }
         }
-        int code = connection.getResponseCode();
-        if (code != HttpURLConnection.HTTP_OK) {
-            connection.disconnect();
-            throw new IOException("HTTP " + code);
-        }
         return connection;
+    }
+
+    private static void requireSuccess(HttpURLConnection connection) throws IOException {
+        int code = connection.getResponseCode();
+        if (code != HttpURLConnection.HTTP_OK) throw new IOException("HTTP " + code);
     }
 
     /**

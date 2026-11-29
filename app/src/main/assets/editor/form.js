@@ -47,6 +47,7 @@
     const rows = document.getElementById("rows");
     const add = document.getElementById("add-row");
     const find = document.getElementById("find-row");
+    const restockAll = document.getElementById("restock-all");
     const itemCount = document.getElementById("item-count");
     const saveState = document.getElementById("save-state");
     const template = document.getElementById("new-row");
@@ -69,8 +70,10 @@
     const revision = editor.elements.namedItem("revision").value;
     const draftId = editor.elements.namedItem("draftId");
     const loadedDraft = readDraft(draftKey);
+    const currentRows = draftRows();
+    const currentStock = new Map(currentRows.map(item => [item.name, item.stock]));
     const baseline = sameVersion(loadedDraft) && Array.isArray(loadedDraft.baseline)
-        ? priceDraftRows(loadedDraft.baseline) : draftRows();
+        ? priceDraftRows(loadedDraft.baseline) : currentRows;
     const baselineRecipes = sameVersion(loadedDraft) && Array.isArray(loadedDraft.baselineRecipes)
         ? loadedDraft.baselineRecipes : selectedRecipes();
     let connected = true;
@@ -297,6 +300,11 @@
         });
         featuredWarning.textContent = count > featuredLimit ? message : "";
         featuredWarning.hidden = count <= featuredLimit;
+        if (restockAll) {
+            const fields = Array.from(rows.querySelectorAll('[data-field="stock"]'));
+            fields.forEach(field => field.classList.toggle("is-sold-out", field.value === "sold-out"));
+            restockAll.hidden = !fields.some(field => field.value === "sold-out");
+        }
     }
 
     function selectedRecipes() {
@@ -349,7 +357,9 @@
     function priceDraftRows(values) {
         return values.map(value => {
             const item = value || {};
-            return { name: item.name, price: item.price, unit: item.unit, featured: !!item.featured };
+            // Drafts from older versions inherit the currently displayed availability.
+            const stock = item.stock || currentStock.get(item.name) || "available";
+            return { name: item.name, price: item.price, unit: item.unit, stock, featured: !!item.featured };
         });
     }
 
@@ -405,7 +415,8 @@
         const describe = item => {
             const name = item.name || "未填写菜名";
             const price = item.price ? item.price + " 元/" + item.unit : "未填写价格";
-            return name + "  " + price + (item.featured ? "  置顶" : "");
+            const stock = item.stock === "sold-out" ? "  售罄" : item.stock === "available" ? "  在售" : "";
+            return name + "  " + price + stock + (item.featured ? "  置顶" : "");
         };
         const items = draft.rows.filter(Boolean);
         if (!Array.isArray(draft.baseline)) return items.map(describe).join("\n");
@@ -415,7 +426,7 @@
         const changes = items.filter(item => {
             const old = original.get(item.name);
             return !old || item.price !== old.price || item.unit !== old.unit
-                || !!item.featured !== !!old.featured;
+                || !!item.featured !== !!old.featured || (item.stock && old.stock && item.stock !== old.stock);
         }).map(describe);
         draft.baseline.filter(item => item && !names.has(item.name))
             .forEach(item => changes.push("拟移除  " + (item.name || "未填写菜名")));
@@ -456,7 +467,7 @@
         draftNotice.hidden = false;
         document.getElementById("restore-draft").addEventListener("click", () => {
             rows.textContent = "";
-            draft.rows.forEach(values => {
+            priceDraftRows(draft.rows).forEach(values => {
                 const row = template.content.firstElementChild.cloneNode(true);
                 row.querySelectorAll("[data-field]").forEach(field => {
                     const value = values && values[field.dataset.field];
@@ -553,6 +564,12 @@
         updateRows();
         scheduleDraft();
         add.focus();
+    });
+    if (restockAll) restockAll.addEventListener("click", () => {
+        rows.querySelectorAll('[data-field="stock"]').forEach(field => { field.value = "available"; });
+        syncFlags();
+        rememberDraft();
+        find.focus();
     });
     rows.addEventListener("change", event => {
         const field = event.target;

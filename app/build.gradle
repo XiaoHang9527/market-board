@@ -8,8 +8,13 @@ def updateManifestUrl = project.findProperty('UPDATE_MANIFEST_URL')
 // 仅局域网联调用的明文 HTTP 开关，正式包保持 false。
 def allowCleartext = project.findProperty('UPDATE_ALLOW_CLEARTEXT') ?: 'false'
 // 版本号允许构建时覆盖，方便联调时造“旧版本 -> 新版本”。
-def appVersionCode = (project.findProperty('VERSION_CODE') ?: '69') as Integer
-def appVersionName = project.findProperty('VERSION_NAME') ?: '0.17.42'
+def appVersionCode = (project.findProperty('VERSION_CODE') ?: '72') as Integer
+def appVersionName = project.findProperty('VERSION_NAME') ?: '0.17.45'
+// Diagnostic builds can request the platform decoder order for the same test clip.
+def legacyPreferSoftwareAvc = (project.findProperty('LEGACY_PREFER_SOFTWARE_AVC') ?: 'true').toString()
+if (!(legacyPreferSoftwareAvc in ['true', 'false'])) {
+    throw new GradleException('LEGACY_PREFER_SOFTWARE_AVC must be true or false')
+}
 def signingValue = { name -> project.findProperty(name) ?: System.getenv(name) }
 def signingPassword = signingValue('MARKET_BOARD_SIGNING_PASSWORD')
 
@@ -24,6 +29,7 @@ android {
         versionCode appVersionCode
         versionName appVersionName
         buildConfigField 'String', 'UPDATE_MANIFEST_URL', "\"${updateManifestUrl}\""
+        buildConfigField 'boolean', 'LEGACY_PREFER_SOFTWARE_AVC', legacyPreferSoftwareAvc
         manifestPlaceholders = [usesCleartextTraffic: allowCleartext]
     }
 

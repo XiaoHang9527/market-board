@@ -15,6 +15,8 @@
     const librarySections = ["video-file-info", "video-storage-info", "video-playback", "video-library"];
     let attempts = new Map();
     let request = null;
+    let checkRequest = null;
+    let checkTimer = null;
     let batch = null;
     let busy = false;
     let libraryDirty = false;
@@ -116,11 +118,12 @@
             document.getElementById("choose-playback-recipes").removeAttribute("aria-disabled");
         }
         upload.disabled = locked || !fileInput.files.length;
-        upload.textContent = batch ? "继续上传" : "上传到电视";
+        const entry = batch && batch.entries[batch.next];
+        upload.textContent = entry ? (entry.cancelPending ? "重试取消" : "查询进度或重试") : "上传到电视";
     }
 
     function settle(complete, message, error) {
-        request = null;
+        stopRequests();
         progress.hidden = true;
         cancel.hidden = true;
         const summary = "已保存 " + batch.saved + " 条，未保存 " + batch.rejected + " 条。";
@@ -181,66 +184,149 @@
         const priorId = attempts.get(entry.key);
         if (!entry.id) {
             entry.attempted = typeof priorId === "string" && /^[a-f0-9]{32}$/.test(priorId);
-            entry.id = entry.attempted ? priorId : Array.from(
-                window.crypto.getRandomValues(new Uint8Array(16)),
-                byte => (byte + 256).toString(16).slice(1)).join("");
+            entry.id = entry.attempted ? priorId : newUploadId();
         }
-        send(entry, entry.attempted);
+        if (entry.cancelPending) check(entry, "cancel", "DELETE");
+        else if (entry.attempted) check(entry, "resume");
+        else postFile(entry, false);
     }
 
-    function send(entry, checkOnly) {
-        const label = "第 " + (batch.next + 1) + " / " + batch.entries.length + " 条";
+    function uploadRequest(method, id) {
         const xhr = new XMLHttpRequest();
-        request = xhr;
-        progress.value = 0;
-        progress.hidden = checkOnly;
-        cancel.hidden = false;
-        showStatus(label + (checkOnly ? "，正在确认是否已保存…" : "，正在上传…"));
+        xhr.open(method, panel.dataset.url);
+        xhr.setRequestHeader("X-Market-Video", "1");
+        xhr.setRequestHeader("X-Market-Upload-Id", id);
+        return xhr;
+    }
 
-        if (!checkOnly) {
-            xhr.upload.onprogress = event => {
-                if (event.lengthComputable && event.total > 0) {
-                    progress.value = Math.floor(event.loaded * 100 / event.total);
-                }
-            };
-            xhr.upload.onload = () => {
-                progress.hidden = true;
-                showStatus(label + (entry.image ? "，电视正在检查图片…" : "，电视正在转换视频，请保持此页面打开…"));
-            };
+    function stopRequests() {
+        clearTimeout(checkTimer);
+        checkTimer = null;
+        const transfers = [request, checkRequest];
+        request = null;
+        checkRequest = null;
+        transfers.forEach(xhr => { if (xhr) xhr.abort(); });
+    }
+
+    function label() {
+        return "第 " + (batch.next + 1) + " / " + batch.entries.length + " 条";
+    }
+
+    function finishEntry(entry, reason) {
+        stopRequests();
+        record(entry, reason);
+        sendNext();
+    }
+
+    function finishCancellation(entry, saved) {
+        record(entry, saved ? "" : "已取消。");
+        settle(true, saved ? "这条已入库，后续上传已取消。" : "本次上传已取消。", false);
+    }
+
+    function scheduleCheck(entry, mode) {
+        checkTimer = setTimeout(() => check(entry, mode), 1500);
+    }
+
+    function check(entry, mode, method = "GET") {
+        const xhr = uploadRequest(method, entry.id);
+        checkRequest = xhr;
+        xhr.timeout = 8000;
+        progress.hidden = true;
+        cancel.hidden = mode === "cancel";
+        if (method === "DELETE") {
+            showStatus(label() + "，正在请求电视取消…");
+        } else if (mode === "resume") {
+            showStatus(label() + "，正在查询电视接收状态…");
         }
-        xhr.onload = () => {
-            const plain = (xhr.getResponseHeader("Content-Type") || "").startsWith("text/plain");
-            if (xhr.status === 200 && plain) {
-                record(entry, "");
-                sendNext();
-            } else if (checkOnly && xhr.status === 404) {
-                send(entry, false);
-            } else if (!checkOnly && xhr.status === 400 && plain) {
-                record(entry, xhr.responseText || "电视无法接收这个文件。");
-                sendNext();
+
+        function disconnected() {
+            if (checkRequest !== xhr) return;
+            checkRequest = null;
+            if (mode === "observe") {
+                showStatus(label() + "，暂时无法确认电视处理状态，仍在等待本次上传回执。");
+                scheduleCheck(entry, mode);
+            } else if (mode === "cancel") {
+                settle(false, "电视尚未确认取消，请恢复连接后点「重试取消」。", true);
             } else {
-                const reason = plain && xhr.responseText ? xhr.responseText : "暂时无法连接电视，请稍后继续上传。";
-                settle(false, reason, true);
+                settle(false, "暂时连不上电视。重试时会先查询状态，未收全的文件需要从头重传。", true);
+            }
+        }
+
+        xhr.onload = () => {
+            if (checkRequest !== xhr) return;
+            const state = xhr.getResponseHeader("X-Market-Upload-State");
+            if (state === "SAVED" || (!state && xhr.status === 200 && xhr.responseText === "文件已保存到电视。")) {
+                if (mode === "cancel") finishCancellation(entry, true);
+                else finishEntry(entry, "");
+            } else if (state === "CANCELLED" && mode !== "resume") {
+                finishCancellation(entry, false);
+            } else if (state === "SENDING" || state === "PROCESSING" || state === "CANCELLING") {
+                let activity = "电视正在接收原片…";
+                if (state === "PROCESSING") activity = entry.image ? "电视正在检查图片…" : "电视正在转换视频…";
+                if (state === "CANCELLING") activity = "电视正在停止并清理临时文件…";
+                showStatus(label() + "，" + activity);
+                scheduleCheck(entry, mode);
+            } else if (mode === "resume" && (xhr.status === 404 || state === "CANCELLED")) {
+                if (state === "CANCELLED") entry.id = newUploadId();
+                postFile(entry, true);
+            } else {
+                disconnected();
             }
         };
-        xhr.onerror = () => settle(false, "连接中断。重连后点「继续上传」，会先确认这个文件是否已保存。", true);
-        xhr.ontimeout = () => settle(false, "连接超时。请稍后点「继续上传」。", true);
-        xhr.onabort = () => settle(false, "上传已暂停，可以继续上传剩余文件。", false);
-        xhr.open(checkOnly ? "GET" : "POST", panel.dataset.url);
-        xhr.timeout = checkOnly ? 8000 : 0;
-        xhr.setRequestHeader("X-Market-Video", "1");
-        xhr.setRequestHeader("X-Market-Upload-Id", entry.id);
-        if (checkOnly) {
-            xhr.send();
-        } else {
-            entry.attempted = true;
-            attempts.set(entry.key, entry.id);
-            saveAttempts();
-            xhr.setRequestHeader("Content-Type", "application/octet-stream");
-            xhr.setRequestHeader("X-Video-Name", encodeURIComponent(entry.file.name));
-            xhr.send(entry.file);
-        }
+        xhr.onerror = xhr.ontimeout = disconnected;
+        xhr.send();
     }
+
+    function postFile(entry, resend) {
+        const xhr = uploadRequest("POST", entry.id);
+        request = xhr;
+        progress.value = 0;
+        progress.hidden = false;
+        cancel.hidden = false;
+        showStatus(label() + (resend ? "，电视没有收全，正在从头重传…" : "，正在上传原片…"));
+        xhr.upload.onprogress = event => {
+            if (request === xhr && event.lengthComputable && event.total > 0) {
+                progress.value = Math.floor(event.loaded * 100 / event.total);
+            }
+        };
+        xhr.upload.onload = () => {
+            if (request !== xhr) return;
+            progress.hidden = true;
+            showStatus(label() + "，手机已发送，正在确认电视处理状态…");
+            check(entry, "observe");
+        };
+        xhr.onload = () => {
+            if (request !== xhr) return;
+            const plain = (xhr.getResponseHeader("Content-Type") || "").startsWith("text/plain");
+            if (xhr.status === 200 && plain) {
+                finishEntry(entry, "");
+            } else if (xhr.getResponseHeader("X-Market-Upload-State") === "CANCELLED") {
+                finishCancellation(entry, false);
+            } else if (xhr.status === 400 && plain) {
+                finishEntry(entry, xhr.responseText || "电视无法接收这个文件。");
+            } else {
+                const reason = plain && xhr.responseText ? xhr.responseText : "电视没有返回此次上传的结果。";
+                settle(false, reason + "可以查询进度或重试。", true);
+            }
+        };
+        xhr.onerror = () => {
+            if (request === xhr) {
+                settle(false, "连接中断。可以查询进度或重试，未收全的文件需要从头重传。", true);
+            }
+        };
+        entry.attempted = true;
+        attempts.set(entry.key, entry.id);
+        saveAttempts();
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.setRequestHeader("X-Video-Name", encodeURIComponent(entry.file.name));
+        xhr.send(entry.file);
+    }
+
+    function newUploadId() {
+        return Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+            byte => (byte + 256).toString(16).slice(1)).join("");
+    }
+
 
     fileInput.addEventListener("change", () => {
         batch = null;
@@ -271,7 +357,11 @@
     });
 
     cancel.addEventListener("click", () => {
-        if (request) request.abort();
+        const entry = batch && batch.entries[batch.next];
+        if (!busy || !entry || !entry.id || entry.cancelPending) return;
+        entry.cancelPending = true;
+        stopRequests();
+        check(entry, "cancel", "DELETE");
     });
     refreshList.addEventListener("click", () => {
         if (busy) return;

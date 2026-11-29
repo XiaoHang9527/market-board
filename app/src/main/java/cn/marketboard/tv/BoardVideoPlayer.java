@@ -12,14 +12,18 @@ import android.view.Surface;
 import android.view.TextureView;
 
 import androidx.annotation.OptIn;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.DecoderCounters;
+import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 
@@ -185,10 +189,30 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
             // Older Amlogic firmware can lose its TextureView output buffers mid-playback,
             // even for valid AVC. Prefer its software decoder and keep alternatives for unsupported formats.
             DefaultRenderersFactory renderers = new DefaultRenderersFactory(getContext())
-                    .setMediaCodecSelector(BoardVideoPlayer::legacyDecoders)
+                    .setMediaCodecSelector(BuildConfig.LEGACY_PREFER_SOFTWARE_AVC
+                            ? BoardVideoPlayer::legacyDecoders : MediaCodecSelector.DEFAULT)
                     .setEnableDecoderFallback(true);
             ExoPlayer current = new ExoPlayer.Builder(getContext(), renderers).build();
             legacyPlayer = current;
+            current.addAnalyticsListener(new AnalyticsListener() {
+                @Override
+                public void onVideoDecoderInitialized(EventTime eventTime, String decoderName,
+                                                      long initializedTimestampMs, long initializationDurationMs) {
+                    if (legacyPlayer != current) return;
+                    Log.i("MarketBoardVideo", "Legacy video decoder: " + decoderName
+                            + ", preferSoftwareAvc=" + BuildConfig.LEGACY_PREFER_SOFTWARE_AVC);
+                }
+
+                @Override
+                public void onVideoInputFormatChanged(EventTime eventTime, Format format,
+                                                      DecoderReuseEvaluation decoderReuseEvaluation) {
+                    if (legacyPlayer != current) return;
+                    String dimensions = format.width > 0 && format.height > 0
+                            ? format.width + "x" + format.height : "unknown";
+                    String frameRate = format.frameRate > 0 ? String.valueOf(format.frameRate) : "unknown";
+                    Log.i("MarketBoardVideo", "Legacy video input: " + dimensions + ", fps=" + frameRate);
+                }
+            });
             current.addListener(new Player.Listener() {
                 @Override
                 public void onPlaybackStateChanged(int state) {
@@ -199,7 +223,7 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
                         if (legacyFrameRendered) notifyFirstFrame();
                     } else if (state == Player.STATE_ENDED) {
                         if (firstFrame) {
-                            Log.i("MarketBoardVideo", "Legacy video reached the end at " + current.getCurrentPosition() + " ms");
+                            logLegacyPlayback(current, "reached the end at", current.getCurrentPosition());
                             listener.onFinished();
                         } else {
                             fail("视频结束前没有显示画面。", null);
@@ -224,7 +248,7 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
                 @Override
                 public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
                     if (legacyPlayer == current && reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
-                        Log.i("MarketBoardVideo", "Legacy video looped after " + oldPosition.positionMs + " ms");
+                        logLegacyPlayback(current, "looped after", oldPosition.positionMs);
                     }
                 }
 
@@ -241,6 +265,18 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
         } catch (RuntimeException error) {
             fail("电视暂时无法启动视频播放器。", error);
         }
+    }
+
+    private static void logLegacyPlayback(ExoPlayer player, String event, long positionMs) {
+        DecoderCounters counters = player.getVideoDecoderCounters();
+        String summary = "Legacy video " + event + " " + positionMs + " ms";
+        if (counters != null) {
+            counters.ensureUpdated();
+            summary += ", rendered=" + counters.renderedOutputBufferCount
+                    + ", dropped=" + counters.droppedBufferCount
+                    + ", maxConsecutiveDropped=" + counters.maxConsecutiveDroppedBufferCount;
+        }
+        Log.i("MarketBoardVideo", summary);
     }
 
     private static List<MediaCodecInfo> legacyDecoders(String mime, boolean secure, boolean tunneling)
@@ -316,7 +352,12 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
         videoWidth = 0;
         videoHeight = 0;
         if (old != null) old.release();
-        if (oldLegacy != null) oldLegacy.release();
+        if (oldLegacy != null) {
+            if (oldLegacy.getVideoDecoderCounters() != null) {
+                logLegacyPlayback(oldLegacy, "stopped at", oldLegacy.getCurrentPosition());
+            }
+            oldLegacy.release();
+        }
         updateTransform();
     }
 

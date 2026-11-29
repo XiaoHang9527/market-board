@@ -110,6 +110,9 @@ final class PhoneEditor extends NanoHTTPD {
             if (request.getUri().equals(path + "/form.js")) {
                 return script("form.js");
             }
+            if (request.getUri().equals(path + "/backup.js")) {
+                return script("backup.js");
+            }
             if (request.getUri().equals(path + "/video.js")) {
                 return script("video.js");
             }
@@ -133,7 +136,15 @@ final class PhoneEditor extends NanoHTTPD {
         }
         if (request.getUri().equals(path + "/video/upload")) {
             if (request.getMethod() == Method.POST) return uploadVideo(request);
-            if (request.getMethod() == Method.GET) return videoUploadStatus(request);
+            if (request.getMethod() == Method.GET || request.getMethod() == Method.DELETE) {
+                return videoUploadStatus(request);
+            }
+        }
+        if (request.getMethod() == Method.GET && request.getUri().equals(path + "/migration.zip")) {
+            return downloadMigration();
+        }
+        if (request.getMethod() == Method.POST && request.getUri().equals(path + "/migration/restore")) {
+            return restoreMigration(request);
         }
         if (request.getMethod() == Method.GET && request.getUri().equals(path + "/backup")) {
             try {
@@ -167,6 +178,51 @@ final class PhoneEditor extends NanoHTTPD {
             return page(Response.Status.METHOD_NOT_ALLOWED, "<h1>请重新打开编辑页</h1>");
         }
         return save(request);
+    }
+
+    private Response downloadMigration() {
+        try {
+            return attachment(newChunkedResponse(Response.Status.OK, "application/zip",
+                    MigrationBackup.exportBackup(store, videos)), "market-board-backup.zip");
+        } catch (MigrationBackup.Invalid error) {
+            return page(Response.Status.BAD_REQUEST, "<h1>无法生成完整备份</h1><p>"
+                    + escape(error.getMessage()) + "</p><a href=\"" + path + "\">返回菜价</a>");
+        } catch (IOException error) {
+            Log.w("MarketBoardBackup", "Backup export failed", error);
+            return page(Response.Status.INTERNAL_ERROR, "<h1>无法生成完整备份</h1><p>请稍后重新下载。</p>");
+        }
+    }
+
+    private Response restoreMigration(IHTTPSession request) {
+        String length = request.getHeaders().get("content-length");
+        if (!sameOrigin(request) || !"1".equals(request.getHeaders().get("x-market-migration"))
+                || !"application/zip".equals(request.getHeaders().get("content-type"))
+                || length == null || !length.matches("[0-9]{1,10}")) {
+            return migrationResult(Response.Status.BAD_REQUEST, "请从手机编辑页选择完整备份 ZIP。");
+        }
+        uploadsInFlight.incrementAndGet();
+        try {
+            MigrationBackup.importBackup(request.getInputStream(), Long.parseLong(length), store, videos, () -> !closed);
+        } catch (MenuStore.Conflict error) {
+            return migrationResult(Response.Status.CONFLICT, "恢复期间菜价或菜谱已更新，请重新恢复。");
+        } catch (MigrationBackup.Invalid | VideoStore.Rejected error) {
+            return migrationResult(Response.Status.BAD_REQUEST, error.getMessage());
+        } catch (IOException error) {
+            Log.w("MarketBoardBackup", "Backup restore failed", error);
+            return migrationResult(Response.Status.BAD_REQUEST, "恢复失败。请检查备份、网络与电视存储后重试。");
+        } finally {
+            uploadsInFlight.decrementAndGet();
+        }
+        onSave.onSaved("完整备份已恢复");
+        return migrationResult(Response.Status.OK, "完整备份已恢复，电视已更新。");
+    }
+
+    private static Response migrationResult(Response.Status status, String message) {
+        Response response = newFixedLengthResponse(status, "text/plain; charset=UTF-8", message);
+        response.closeConnection(true);
+        response.addHeader("Cache-Control", "no-store");
+        response.addHeader("X-Content-Type-Options", "nosniff");
+        return response;
     }
 
     private static Response attachment(Response response, String filename) {
@@ -216,7 +272,9 @@ final class PhoneEditor extends NanoHTTPD {
             if (videos.receive(request.getInputStream(), bytes, name, id, () -> !closed)) {
                 onVideoChange.run();
             }
-            return uploadResponse(Response.Status.OK, "文件已保存到电视。");
+            return uploadStateResponse(VideoStore.UploadState.SAVED);
+        } catch (VideoStore.UploadCancelled error) {
+            return uploadStateResponse(VideoStore.UploadState.CANCELLED);
         } catch (VideoStore.Rejected error) {
             return uploadResponse(Response.Status.BAD_REQUEST, error.getMessage());
         } catch (VideoStore.UploadBusy error) {
@@ -234,12 +292,37 @@ final class PhoneEditor extends NanoHTTPD {
     private Response videoUploadStatus(IHTTPSession request) {
         String id = request.getHeaders().get("x-market-upload-id");
         if (!sameOrigin(request) || !"1".equals(request.getHeaders().get("x-market-video"))
-                || !VideoStore.validUploadId(id)) {
+                || !request.getParameters().isEmpty() || !VideoStore.validUploadId(id)) {
             return uploadResponse(Response.Status.BAD_REQUEST, "请从电视的扫码页面重新选择文件。");
         }
-        return videos.hasUpload(id)
-                ? uploadResponse(Response.Status.OK, "文件已保存到电视。")
-                : uploadResponse(Response.Status.NOT_FOUND, "这个文件还没有保存。");
+        return uploadStateResponse(request.getMethod() == Method.DELETE
+                ? videos.cancelUpload(id) : videos.uploadState(id));
+    }
+
+    private static Response uploadStateResponse(VideoStore.UploadState state) {
+        Response response;
+        switch (state) {
+            case SENDING:
+                response = uploadResponse(Response.Status.ACCEPTED, "电视正在接收文件。");
+                break;
+            case PROCESSING:
+                response = uploadResponse(Response.Status.ACCEPTED, "电视正在处理文件。");
+                break;
+            case CANCELLING:
+                response = uploadResponse(Response.Status.ACCEPTED, "电视正在停止并清理临时文件。");
+                break;
+            case CANCELLED:
+                response = uploadResponse(Response.Status.CONFLICT, "已取消上传，未保存这个文件。");
+                break;
+            case SAVED:
+                response = uploadResponse(Response.Status.OK, "文件已保存到电视。");
+                break;
+            default:
+                response = uploadResponse(Response.Status.NOT_FOUND, "这个文件还没有保存。");
+                break;
+        }
+        response.addHeader("X-Market-Upload-State", state.name());
+        return response;
     }
 
     private static Response uploadResponse(Response.Status status, String message) {
@@ -379,6 +462,7 @@ final class PhoneEditor extends NanoHTTPD {
             if ("restore".equals(action) || "import".equals(action) || "undo-import".equals(action)) {
                 return saveMenuAction(action, revision, parameters);
             }
+            List<String> previouslySoldOut = MenuStore.soldOutNames(store.snapshot().items);
             for (int index = 0; index < MenuStore.MAX_ITEMS; index++) {
                 String name = field(parameters, "name" + index).trim();
                 String price = field(parameters, "price" + index).trim();
@@ -386,8 +470,14 @@ final class PhoneEditor extends NanoHTTPD {
                 if (name.isEmpty() && price.isEmpty() && !featured) {
                     continue;
                 }
+                String stock = field(parameters, "stock" + index);
+                if (!stock.isEmpty() && !"available".equals(stock) && !"sold-out".equals(stock)) {
+                    throw new IllegalArgumentException();
+                }
+                // A form opened before this version has no stock controls.
+                boolean soldOut = stock.isEmpty() ? previouslySoldOut.contains(name) : "sold-out".equals(stock);
                 items.add(new MenuStore.Item(name, price, field(parameters, "unit" + index),
-                        false, featured));
+                        soldOut, featured));
             }
             recipes = readRecipes(parameters);
         } catch (IllegalArgumentException error) {
@@ -399,7 +489,7 @@ final class PhoneEditor extends NanoHTTPD {
                 if (closed) {
                     return editorClosed();
                 }
-                store.saveFromPhone(revision, items, recipes);
+                store.save(revision, items, recipes, true);
             }
         } catch (MenuStore.Conflict error) {
             return conflict();
@@ -582,7 +672,9 @@ final class PhoneEditor extends NanoHTTPD {
                 .append("\"><input type=\"hidden\" name=\"draftId\" value=\"\">");
         appendRecipes(html, recipes);
         html.append("<div class=\"row-heading\"><p id=\"item-count\">").append(items.size())
-                .append(" 样菜</p><button id=\"find-row\" class=\"secondary\" type=\"button\" hidden>找菜改价</button></div>"
+                .append(" 样菜</p><div class=\"row-buttons\">"
+                        + "<button id=\"restock-all\" class=\"secondary\" type=\"button\" hidden>恢复全部在售</button>"
+                        + "<button id=\"find-row\" class=\"secondary\" type=\"button\" hidden>找菜改价</button></div></div>"
                         + "<p id=\"featured-warning\" class=\"error\" role=\"status\" hidden></p><div id=\"rows\">");
         for (int index = 0; index < items.size(); index++) {
             appendRow(html, Integer.toString(index), items.get(index));
@@ -656,12 +748,13 @@ final class PhoneEditor extends NanoHTTPD {
                         + "<input id=\"video-file\" type=\"file\" accept=\"image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,video/*,.mp4,.mov,.m4v,.3gp,.webm,.mkv\" multiple hidden>"
                         + "<p>图片支持 JPG、PNG、WebP，每张最多 ").append(UploadedImage.MAX_MIB)
                 .append(" MB，轮播时每张显示 ").append(UploadedImage.DISPLAY_MS / 1000)
-                .append(" 秒。视频优先转换至最高 1080p，可上传长视频。实际可用大小取决于电视剩余空间和轮播库容量。</p>")
-                .append("<p id=\"video-storage-info\">轮播文件已用 ")
-                .append(formatSpace(state.usedBytes)).append(" · 还可上传 ")
-                .append(formatSpace(state.availableBytes)).append("</p>"
+                .append(" 秒。视频优先转换至最高 1080p，可上传长视频。电视需要同时存放原片、成片和临时音频。</p>")
+                .append("<p id=\"video-storage-info\">轮播库已用 ")
+                .append(formatSpace(state.usedBytes)).append(" · 成片还可占用 ")
+                .append(formatSpace(state.libraryAvailableBytes)).append(" · 电视可用暂存空间 ")
+                .append(formatSpace(state.diskAvailableBytes)).append("</p>"
                         + "<div class=\"video-actions\"><button id=\"send-video\" type=\"button\" hidden disabled>上传到电视</button>"
-                        + "<button id=\"cancel-video\" type=\"button\" class=\"secondary\" hidden>暂停上传</button>"
+                        + "<button id=\"cancel-video\" type=\"button\" class=\"secondary\" hidden>取消本次上传</button>"
                         + "<button id=\"refresh-video-list\" type=\"button\" class=\"secondary\" hidden>刷新轮播列表</button></div>"
                         + "<progress id=\"video-progress\" max=\"100\" aria-label=\"上传进度\" hidden></progress>"
                         + "<p id=\"video-status\" role=\"status\" hidden></p>"
@@ -830,7 +923,19 @@ final class PhoneEditor extends NanoHTTPD {
                 .append("\"><input type=\"hidden\" name=\"action\" value=\"import\">"
                 + "<textarea name=\"backup\" rows=\"6\" aria-label=\"备份内容\" "
                 + "placeholder=\"把备份 JSON 粘贴到这里\"></textarea>"
-                + "<button type=\"submit\" class=\"secondary\">恢复这份备份</button></form></details>");
+                + "<button type=\"submit\" class=\"secondary\">恢复这份备份</button></form>");
+        html.append("<h2>完整备份（ZIP）</h2><p>换电视时一起带走菜价、菜谱、图片、视频和轮播设置。"
+                        + "恢复会替换当前内容，请先下载当前电视的备份。</p><p><a href=\"")
+                .append(path).append("/migration.zip\" download=\"market-board-backup.zip\">下载完整备份</a></p>")
+                .append("<section id=\"migration-restore\" hidden data-limit=\"")
+                .append(MigrationBackup.MAX_ARCHIVE_BYTES).append("\" data-url=\"").append(path)
+                .append("/migration/restore\"><label for=\"migration-file\">选择完整备份 ZIP</label>"
+                        + "<input id=\"migration-file\" type=\"file\" accept=\".zip,application/zip\">"
+                        + "<button id=\"migration-send\" type=\"button\" class=\"secondary\" disabled>恢复完整备份</button>"
+                        + "<progress id=\"migration-progress\" max=\"100\" hidden></progress>"
+                        + "<p id=\"migration-status\" role=\"status\"></p><a id=\"migration-return\" hidden href=\"")
+                .append(path).append("\">重新打开菜价</a></section><script src=\"")
+                .append(path).append("/backup.js\" defer></script></details>");
     }
 
     private static void appendNameOptions(StringBuilder html, String group, List<String> names) {
@@ -860,6 +965,10 @@ final class PhoneEditor extends NanoHTTPD {
                     .append(unit.equals(item.unit) ? " selected" : "").append(">每").append(unit).append("</option>");
         }
         html.append("</select></label><div class=\"row-actions\">"
+                        + "<select class=\"stock-select\" aria-label=\"售卖状态\" data-field=\"stock\" name=\"stock")
+                .append(index).append("\"><option value=\"available\"").append(item.soldOut ? "" : " selected")
+                .append(">在售</option><option value=\"sold-out\"").append(item.soldOut ? " selected" : "")
+                .append(">售罄</option></select>"
                         + "<details class=\"row-more\"><summary>更多</summary><div class=\"row-more-actions\">"
                         + "<button class=\"choose-name secondary\" type=\"button\" hidden>重新选菜名</button>"
                         + "<label class=\"check-label\"><input type=\"checkbox\" data-field=\"featured\" name=\"featured")
@@ -892,9 +1001,14 @@ final class PhoneEditor extends NanoHTTPD {
                         + ".name-field{grid-column:1/-1}.name-field input{font-weight:750}"
                         + "section>label,section>.price-field{min-width:0}"
                         + ".row-heading,.picker-header{display:flex;align-items:center;justify-content:space-between;gap:.5rem}"
-                        + ".row-heading p{margin:0;font-weight:700}.row-error{font-size:.9rem;margin:.35rem 0 0}"
+                        + ".row-heading p{margin:0;font-weight:700;flex-shrink:0}"
+                        + ".row-buttons{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:.4rem}"
+                        + ".row-error{font-size:.9rem;margin:.35rem 0 0}"
                         + "input[aria-invalid=true]{border-color:#941d16}"
-                        + ".row-actions{grid-column:1/-1}"
+                        + ".row-actions{grid-column:1/-1;display:flex;align-items:flex-start;gap:.75rem}"
+                        + ".row-actions select{width:auto;min-width:6.2rem}"
+                        + ".stock-select.is-sold-out{color:#941d16;border-color:#941d16}"
+                        + ".row-more{min-width:0;flex:1}"
                         + ".check-label,.row-more summary,.tools summary{min-height:48px;display:flex;align-items:center;gap:.5rem}"
                         + ".row-more summary,.tools summary{color:#284d38;cursor:pointer;font-weight:700}"
                         + ".row-more summary::before,.tools summary::before{content:'▸'}.row-more[open] summary::before,.tools[open] summary::before{content:'▾'}"

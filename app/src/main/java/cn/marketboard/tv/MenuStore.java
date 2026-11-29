@@ -171,18 +171,6 @@ final class MenuStore {
                 pricesChanged ? nextPrevious(menu) : menu.previous));
     }
 
-    /** 手机只编辑价格相关字段，保留遥控器设置的同名菜品状态。 */
-    synchronized void saveFromPhone(long revision, List<Item> items, List<String> recipes)
-            throws IOException, Conflict {
-        checkRevision(revision);
-        Set<String> soldOut = new LinkedHashSet<>(soldOutNames(menu.items));
-        List<Item> updated = new ArrayList<>(items.size());
-        for (Item item : items) {
-            updated.add(new Item(item.name, item.price, item.unit, soldOut.contains(item.name), item.featured));
-        }
-        save(revision, updated, recipes, true);
-    }
-
     synchronized Menu saveRecipes(List<String> expected, List<String> recipes) throws IOException, Conflict {
         if (!menu.recipes.equals(expected)) {
             throw new Conflict();
@@ -223,6 +211,35 @@ final class MenuStore {
         } catch (JSONException error) {
             throw new IOException("无法生成菜价备份", error);
         }
+    }
+
+    static Menu readMigrationMenu(JSONObject document, Menu target) throws JSONException, IOException {
+        if (document.getInt("schemaVersion") != SCHEMA_VERSION) {
+            throw new IOException("备份中的菜价版本不兼容。");
+        }
+        String date = document.getString("confirmedDate");
+        if (!date.isEmpty() && !date.equals(storedDate(date))) {
+            throw new IOException("备份中的菜价日期无效。");
+        }
+        return decodeMenu(document, target.revision + 1, date, null);
+    }
+
+    synchronized JSONObject migrationJournal() throws IOException {
+        try {
+            return encodeFullMenu(menu);
+        } catch (JSONException error) {
+            throw new IOException("无法保留恢复前的菜价。", error);
+        }
+    }
+
+    synchronized void writeMigrationMenu(Menu expected, Menu imported) throws IOException, Conflict {
+        checkRevision(expected.revision);
+        write(imported);
+    }
+
+    synchronized void finishMigrationMenu(Menu imported) {
+        menu = imported;
+        recoveredFromCorruption = false;
     }
 
     /** 用备份覆盖当前菜价；版本号继续递增，避免和手机页旧草稿冲突。 */
@@ -598,11 +615,7 @@ final class MenuStore {
     private void write(Menu value) throws IOException {
         byte[] encoded;
         try {
-            JSONObject data = encodeMenu(value);
-            if (value.beforeImport != null) {
-                data.put("beforeImport", encodeMenu(value.beforeImport));
-            }
-            encoded = data.toString().getBytes(StandardCharsets.UTF_8);
+            encoded = encodeFullMenu(value).toString().getBytes(StandardCharsets.UTF_8);
         } catch (JSONException error) {
             throw new IOException("菜价无法保存", error);
         }
@@ -632,6 +645,14 @@ final class MenuStore {
             array.put(row);
         }
         return array;
+    }
+
+    private static JSONObject encodeFullMenu(Menu value) throws JSONException {
+        JSONObject data = encodeMenu(value);
+        if (value.beforeImport != null) {
+            data.put("beforeImport", encodeMenu(value.beforeImport));
+        }
+        return data;
     }
 
     private static JSONObject encodeMenu(Menu value) throws JSONException {

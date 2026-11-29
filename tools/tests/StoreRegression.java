@@ -21,10 +21,29 @@ public final class StoreRegression {
     public static void main(String[] args) throws Exception {
         File root = new File(args[0]);
         boolean videoOnly = args.length > 1 && "video".equals(args[1]);
+        testFrameSelection();
         if (!videoOnly) testMenu(directory(root, "menus"));
         testVideos(directory(root, "videos"), new File(root, "sample.mp4"));
         String menu = videoOnly ? "" : "menu recovery, draft publication, backup/undo, ";
         System.out.println("PASS: " + menu + "video recovery, quota, upload and removal");
+    }
+
+    private static void testFrameSelection() {
+        VideoFrameSelection variable = new VideoFrameSelection(30);
+        long startUs = 2_000_000L;
+        for (int frame = 0; frame < 300; frame++) {
+            long timestamp = startUs + Math.round(frame * 1_000_000.0 / 30.0)
+                    - (frame % 2 == 0 ? 0 : 1_333);
+            require(variable.keep(timestamp), "preserve near-30 fps frames with short intervals");
+            require(!variable.keep(timestamp), "duplicate frame");
+        }
+
+        VideoFrameSelection fast = new VideoFrameSelection(60);
+        require(fast.frameRate == 30, "60 fps encoding target");
+        for (int frame = 0; frame < 600; frame++) {
+            long timestamp = startUs + Math.round(frame * 1_000_000.0 / 60.0);
+            require(fast.keep(timestamp) == (frame % 2 == 0), "even 60 to 30 fps decimation");
+        }
     }
 
     private static void testMenu(File root) throws Exception {
@@ -110,6 +129,14 @@ public final class StoreRegression {
             require(store.snapshot().revision == state.revision && !new File(media, "incoming.part").exists(),
                     "invalid upload leaves the library unchanged and cleans up staging");
         }
+        String cancelledId = "00000000000000000000000000000005";
+        require(store.cancelUpload(cancelledId) == VideoStore.UploadState.CANCELLED, "cancel before request");
+        try {
+            store.receive(null, sample.length(), "cancelled.mp4", cancelledId, () -> true);
+            throw new AssertionError("A cancelled upload started after its cancel request");
+        } catch (VideoStore.UploadCancelled expected) {
+            require(store.snapshot().revision == state.revision, "cancelled upload leaves the library unchanged");
+        }
         String uploadId = "00000000000000000000000000000004";
         require(!store.hasUpload(uploadId), "unknown upload ID");
         store.recordPlaybackError(state.generation, second, "测试视频失败");
@@ -122,6 +149,8 @@ public final class StoreRegression {
         VideoStore restarted = videoStore(root);
         state = restarted.snapshot();
         require(restarted.hasUpload(uploadId), "a persisted upload can be confirmed after restart");
+        require(restarted.cancelUpload(uploadId) == VideoStore.UploadState.SAVED,
+                "late cancellation must preserve a saved file");
         try (FileInputStream input = new FileInputStream(sample)) {
             require(!restarted.receive(input, sample.length(), "test.mp4", uploadId, () -> true)
                     && input.read() == -1, "a replay consumes the request and returns the saved result after restart");

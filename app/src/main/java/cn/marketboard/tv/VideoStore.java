@@ -27,12 +27,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,6 +44,7 @@ final class VideoStore {
     static final int MAX_VIDEOS = 12;
     static final long LIBRARY_LIMIT_BYTES = 1536L * 1024 * 1024;
     private static final long RESERVED_BYTES = 128L * 1024 * 1024;
+    private static final long MIN_VIDEO_WORK_BYTES = 4L * 1024 * 1024;
     private static final String VIDEO_MODE = "video_mode";
     private static final String VIDEO_MUTED = "video_muted";
     private static final String VIDEO_VOLUME = "video_volume";
@@ -63,6 +64,28 @@ final class VideoStore {
 
     static final class UploadBusy extends IOException {
         UploadBusy() { super("电视正在接收另一个文件，请稍后继续上传。"); }
+    }
+
+    enum UploadState { SENDING, PROCESSING, CANCELLING, CANCELLED, SAVED, MISSING }
+
+    static final class UploadCancelled extends IOException {
+        UploadCancelled() { super("已取消上传，未保存这个文件。"); }
+    }
+
+    private static final class UploadJob implements Active {
+        final String id;
+        private final Active connection;
+        volatile boolean processing;
+        volatile boolean cancelled;
+
+        UploadJob(String id, Active connection) {
+            this.id = id;
+            this.connection = connection;
+        }
+
+        @Override public boolean isActive() {
+            return !cancelled && connection.isActive();
+        }
     }
 
     static final class Clip {
@@ -105,7 +128,8 @@ final class VideoStore {
         final boolean fill;
         final boolean fullscreen;
         final long usedBytes;
-        final long availableBytes;
+        final long libraryAvailableBytes;
+        final long diskAvailableBytes;
         final boolean recovered;
         private final boolean selectedImages;
         private final boolean selectedVideos;
@@ -113,7 +137,7 @@ final class VideoStore {
         State(List<Clip> clips, long revision, long generation, boolean videoMode,
               Map<String, String> playbackErrors,
               boolean muted, int volume, boolean fill, boolean fullscreen,
-              long usedBytes, long availableBytes, boolean recovered) {
+              long usedBytes, long libraryAvailableBytes, long diskAvailableBytes, boolean recovered) {
             this.clips = clips;
             List<Clip> selected = new ArrayList<>();
             int playable = 0;
@@ -141,7 +165,8 @@ final class VideoStore {
             this.fill = fill;
             this.fullscreen = fullscreen;
             this.usedBytes = usedBytes;
-            this.availableBytes = availableBytes;
+            this.libraryAvailableBytes = libraryAvailableBytes;
+            this.diskAvailableBytes = diskAvailableBytes;
             this.recovered = recovered;
         }
 
@@ -168,6 +193,8 @@ final class VideoStore {
     private final AtomicFile library;
     private final SharedPreferences preferences;
     private final AtomicBoolean uploading = new AtomicBoolean();
+    private final Set<String> cancelledUploads = new LinkedHashSet<>();
+    private UploadJob uploadJob;
     private final Map<String, String> playbackErrors = new LinkedHashMap<>();
     private boolean videoMode;
     private boolean muted;
@@ -214,10 +241,9 @@ final class VideoStore {
 
     synchronized State snapshot() {
         long used = usedBytes();
-        long available = clips.size() >= MAX_VIDEOS ? 0
-                : Math.max(0, Math.min(LIBRARY_LIMIT_BYTES - used, diskAvailableBytes()));
+        long libraryAvailable = clips.size() >= MAX_VIDEOS ? 0 : Math.max(0, LIBRARY_LIMIT_BYTES - used);
         return new State(clips, revision, generation, videoMode, playbackErrors, muted, volume, fill, fullscreen,
-                used, available, recovered);
+                used, libraryAvailable, diskAvailableBytes(), recovered);
     }
 
     private long usedBytes() {
@@ -328,6 +354,133 @@ final class VideoStore {
         return id != null && id.matches("[a-f0-9]{32}");
     }
 
+    static final class MigrationState {
+        final long revision;
+        final List<Clip> clips;
+        final JSONObject settings;
+
+        MigrationState(long revision, List<Clip> clips, JSONObject settings) {
+            this.revision = revision;
+            this.clips = clips;
+            this.settings = settings;
+        }
+    }
+
+    synchronized MigrationState migrationState() throws IOException {
+        try {
+            JSONObject settings = new JSONObject().put("enabled", videoMode).put("muted", muted)
+                    .put("volume", volume).put("fill", fill).put("fullscreen", fullscreen);
+            return new MigrationState(revision, clips, settings);
+        } catch (JSONException error) {
+            throw new IOException("无法读取播放设置。", error);
+        }
+    }
+
+    static synchronized void recoverMigration(Context context) throws IOException {
+        MigrationBackup.recoverAtStartup(context.getFilesDir(),
+                context.getSharedPreferences("board-media", Context.MODE_PRIVATE));
+    }
+
+    File migrationRoot() { return directory.getParentFile(); }
+
+    long migrationFreeBytes() { return diskAvailableBytes(); }
+
+    boolean beginMigration() { return uploading.compareAndSet(false, true); }
+
+    void endMigration() { uploading.set(false); }
+
+    static void validateMigrationSettings(JSONObject settings) throws JSONException, IOException {
+        settings.getBoolean("enabled");
+        settings.getBoolean("muted");
+        settings.getBoolean("fill");
+        settings.getBoolean("fullscreen");
+        int volume = settings.getInt("volume");
+        if (volume < 0 || volume > 100) throw new IOException("备份中的音量设置无效。");
+    }
+
+    static long validateMigrationMedia(File file, long size, boolean image, Active active) throws IOException {
+        if (!image) return inspectVideo(file, size, false, active);
+        UploadedImage.load(file, UploadedImage.bounds(file)).recycle();
+        return 0;
+    }
+
+    static void writeMigrationSettings(SharedPreferences preferences, JSONObject settings)
+            throws IOException, JSONException {
+        if (!preferences.edit().putBoolean(VIDEO_MODE, settings.getBoolean("enabled"))
+                .putBoolean(VIDEO_MUTED, settings.getBoolean("muted")).putInt(VIDEO_VOLUME, settings.getInt("volume"))
+                .putBoolean(VIDEO_FILL, settings.getBoolean("fill"))
+                .putBoolean(BOARD_FULLSCREEN, settings.getBoolean("fullscreen")).commit()) {
+            throw new IOException("无法恢复播放设置。");
+        }
+    }
+
+    synchronized void installMigration(MigrationState expected, JSONObject settings, List<Clip> staged,
+                                       MenuStore menus, MenuStore.Menu oldMenu, MenuStore.Menu imported)
+            throws IOException, JSONException, MenuStore.Conflict {
+        MigrationState current = migrationState();
+        if (current.revision != expected.revision || !current.settings.toString().equals(expected.settings.toString())) {
+            throw new Rejected("播放设置或轮播库已更新，请重新恢复。");
+        }
+        synchronized (menus) {
+            if (menus.snapshot().revision != oldMenu.revision) throw new MenuStore.Conflict();
+            synchronized (MigrationBackup.class) {
+                File root = migrationRoot();
+                MigrationBackup.recover(root, preferences);
+                if (!directory.isDirectory() && !directory.mkdirs()) {
+                    throw new IOException("无法创建轮播目录。");
+                }
+                List<Clip> oldClips = clips;
+                List<Clip> next = new ArrayList<>();
+                JSONArray newFileNames = new JSONArray();
+                for (Clip clip : staged) {
+                    File destination = fileFor(clip.id, clip.image);
+                    if (destination.exists()) throw new IOException("无法创建轮播文件。");
+                    next.add(new Clip(clip.id, clip.title, destination, clip.selected, clip.size,
+                            clip.durationUs, clip.sourceSize, clip.image));
+                    newFileNames.put(destination.getName());
+                }
+                MigrationBackup.saveJournal(root, menus.migrationJournal(), libraryJson(revision, oldClips),
+                        current.settings, newFileNames);
+                try {
+                    for (int i = 0; i < staged.size(); i++) {
+                        Os.rename(staged.get(i).file.getPath(), next.get(i).file.getPath());
+                    }
+                    try {
+                        syncDirectory();
+                    } catch (ErrnoException error) {
+                        Log.w(TAG, "Could not sync restored media directory", error);
+                    }
+                    writeMigrationSettings(preferences, settings);
+                    MigrationBackup.writeJson(library, libraryJson(revision + 1, next));
+                    menus.writeMigrationMenu(oldMenu, imported);
+                    MigrationBackup.finishJournal(root);
+                } catch (IOException | ErrnoException | JSONException | MenuStore.Conflict | RuntimeException error) {
+                    try {
+                        MigrationBackup.recover(root, preferences);
+                    } catch (IOException rollbackError) {
+                        error.addSuppressed(rollbackError);
+                        Log.e(TAG, "Backup rollback will be retried at startup", rollbackError);
+                    }
+                    if (error instanceof MenuStore.Conflict) throw (MenuStore.Conflict) error;
+                    throw new IOException("无法保存完整备份。请检查电视存储后重试。", error);
+                }
+                // Do not change the running board until both stores have been written.
+                menus.finishMigrationMenu(imported);
+                applyLibrary(next);
+                videoMode = settings.getBoolean("enabled");
+                muted = settings.getBoolean("muted");
+                volume = settings.getInt("volume");
+                fill = settings.getBoolean("fill");
+                fullscreen = settings.getBoolean("fullscreen");
+                recovered = false;
+                playbackErrors.clear();
+                for (Clip clip : oldClips) {
+                    if (!clip.file.delete()) Log.w(TAG, "Could not remove previous media after backup restore");
+                }
+            }
+        }
+    }
+
     private Clip findClip(String id) {
         for (Clip clip : clips) {
             if (clip.id.equals(id)) return clip;
@@ -335,7 +488,30 @@ final class VideoStore {
         return null;
     }
 
-    boolean receive(InputStream input, long length, String filename, String uploadId, Active active) throws IOException {
+    synchronized UploadState uploadState(String id) {
+        if (uploadJob != null && id.equals(uploadJob.id)) {
+            if (uploadJob.cancelled) return UploadState.CANCELLING;
+            return uploadJob.processing ? UploadState.PROCESSING : UploadState.SENDING;
+        }
+        if (hasUpload(id)) return UploadState.SAVED;
+        return cancelledUploads.contains(id) ? UploadState.CANCELLED : UploadState.MISSING;
+    }
+
+    synchronized UploadState cancelUpload(String id) {
+        if (hasUpload(id)) return UploadState.SAVED;
+        // Remember recent cancellations so a POST arriving after its cancellation cannot start.
+        cancelledUploads.add(id);
+        if (cancelledUploads.size() > MAX_VIDEOS * 2) {
+            cancelledUploads.remove(cancelledUploads.iterator().next());
+        }
+        if (uploadJob != null && id.equals(uploadJob.id)) {
+            uploadJob.cancelled = true;
+            return UploadState.CANCELLING;
+        }
+        return UploadState.CANCELLED;
+    }
+
+    boolean receive(InputStream input, long length, String filename, String uploadId, Active connection) throws IOException {
         boolean imageName = UploadedImage.isImageName(filename);
         if (imageName && length > UploadedImage.MAX_BYTES) throw imageTooLarge();
         if (uploadId != null && !validUploadId(uploadId)) {
@@ -344,8 +520,11 @@ final class VideoStore {
         if (length <= 0) {
             throw new Rejected("请选择一个非空文件。");
         }
-        if (!uploading.compareAndSet(false, true)) {
-            throw new UploadBusy();
+        UploadJob job = new UploadJob(uploadId, connection);
+        synchronized (this) {
+            if (cancelledUploads.contains(uploadId)) throw new UploadCancelled();
+            if (!uploading.compareAndSet(false, true)) throw new UploadBusy();
+            uploadJob = job;
         }
         try {
             String title = titleFor(filename, imageName);
@@ -361,23 +540,29 @@ final class VideoStore {
                     throw new Rejected("轮播库已满，请先删除一个文件。");
                 } else if (usedBytes() >= LIBRARY_LIMIT_BYTES) {
                     throw new Rejected("轮播库容量已满，请先删除用不到的文件。");
+                } else if (imageName && length > LIBRARY_LIMIT_BYTES - usedBytes()) {
+                    throw librarySpaceExceeded();
                 }
             }
             if (replay) {
                 // 直接重传时要读完请求体，否则关连接可能让客户端收不到成功回执。
-                copyUpload(input, null, length, active);
+                copyUpload(input, null, length, job);
                 return false;
             }
             if (!directory.isDirectory() && !directory.mkdirs()) {
                 throw new IOException("无法创建视频目录");
             }
-            if (length > diskAvailableBytes()) {
-                throw insufficientSpace();
+            long diskSpace = diskAvailableBytes();
+            if (length > diskSpace) throw insufficientSpace();
+            if (length > UploadedImage.MAX_BYTES && diskSpace - length < MIN_VIDEO_WORK_BYTES) {
+                throw insufficientVideoSpace();
             }
             try (FileOutputStream output = new FileOutputStream(staging)) {
-                copyUpload(input, output, length, active);
+                copyUpload(input, output, length, job);
                 output.getFD().sync();
             }
+            if (job.cancelled) throw new UploadCancelled();
+            job.processing = true;
             BitmapFactory.Options imageBounds = UploadedImage.bounds(staging);
             boolean image = imageName || UploadedImage.isImage(imageBounds);
             File stored;
@@ -393,13 +578,16 @@ final class VideoStore {
                 stored = staging;
                 durationUs = 0;
             } else {
-                inspectVideo(staging, length, false, active);
-                ConversionStorage storage = new ConversionStorage(active);
+                if (diskAvailableBytes() < MIN_VIDEO_WORK_BYTES) throw insufficientVideoSpace();
+                inspectVideo(staging, length, false, job);
+                ConversionStorage storage = new ConversionStorage(job);
                 try {
                     durationUs = LegacyVideoTranscoder.convert(staging, converted, convertedAudio, storage,
                             result -> inspectVideo(result, result.length(), true, storage));
                 } catch (IOException | RuntimeException error) {
-                    if (storage.insufficient || diskAvailableBytes() == 0) throw insufficientSpace();
+                    if (job.cancelled) throw new UploadCancelled();
+                    if (storage.libraryFull) throw librarySpaceExceeded();
+                    if (storage.insufficient || diskAvailableBytes() == 0) throw insufficientVideoSpace();
                     Log.w(TAG, "Video conversion failed", error);
                     throw new Rejected("电视无法完成这条视频的转换，可能是编码、分辨率或帧率超出电视能力。"
                             + COMPATIBLE_EXPORT);
@@ -407,18 +595,16 @@ final class VideoStore {
                 try (FileOutputStream output = new FileOutputStream(converted, true)) {
                     output.getFD().sync();
                 }
-                if (diskAvailableBytes() == 0) throw insufficientSpace();
+                if (diskAvailableBytes() == 0) throw insufficientVideoSpace();
                 stored = converted;
             }
             long storedLength = stored.length();
             synchronized (this) {
-                if (!active.isActive()) {
+                if (!job.isActive()) {
                     throw new IOException("上传连接已关闭");
                 }
                 String id = uploadId == null ? UUID.randomUUID().toString().replace("-", "") : uploadId;
-                if (storedLength > LIBRARY_LIMIT_BYTES - usedBytes()) {
-                    throw new Rejected("文件超出剩余容量，请先清理轮播库。");
-                }
+                if (storedLength > LIBRARY_LIMIT_BYTES - usedBytes()) throw librarySpaceExceeded();
                 File destination = fileFor(id, image);
                 try {
                     Os.rename(stored.getPath(), destination.getPath());
@@ -443,16 +629,29 @@ final class VideoStore {
                 }
             }
             return true;
+        } catch (IOException error) {
+            if (job.cancelled) throw new UploadCancelled();
+            throw error;
         } finally {
             staging.delete();
             converted.delete();
             convertedAudio.delete();
-            uploading.set(false);
+            synchronized (this) {
+                uploadJob = null;
+                uploading.set(false);
+            }
         }
     }
 
-    private static void copyUpload(InputStream input, OutputStream output, long remaining, Active active) throws IOException {
+    private static Rejected librarySpaceExceeded() {
+        return new Rejected("成片超出轮播库剩余容量，请先删除用不到的轮播文件。");
+    }
 
+    private static Rejected insufficientVideoSpace() {
+        return new Rejected("电视剩余空间不足以同时保存原片、转换后的成片和临时音频，请先释放电视存储空间。");
+    }
+
+    private static void copyUpload(InputStream input, OutputStream output, long remaining, Active active) throws IOException {
         byte[] buffer = new byte[64 * 1024];
         while (remaining > 0) {
             if (!active.isActive()) {
@@ -478,19 +677,24 @@ final class VideoStore {
         private final Active request;
         private long nextSpaceCheck;
         private boolean insufficient;
+        private boolean libraryFull;
 
         ConversionStorage(Active request) {
             this.request = request;
         }
 
         @Override public boolean isActive() {
-            if (insufficient || !request.isActive()) return false;
+            if (insufficient || libraryFull || !request.isActive()) return false;
             long now = SystemClock.elapsedRealtime();
             if (now >= nextSpaceCheck) {
                 nextSpaceCheck = now + 1_000;
                 insufficient = diskAvailableBytes() == 0;
+                // The muxer writes the finished video while the source and any temporary audio remain on disk.
+                synchronized (VideoStore.this) {
+                    libraryFull = converted.length() > LIBRARY_LIMIT_BYTES - usedBytes();
+                }
             }
-            return !insufficient;
+            return !insufficient && !libraryFull;
         }
     }
 
@@ -507,7 +711,7 @@ final class VideoStore {
                 : "clip-" + id + (image ? ".img" : ".mp4"));
     }
 
-    private static String titleFor(String name, boolean image) {
+    static String titleFor(String name, boolean image) {
         String local = name == null ? "" : name.replace('\\', '/');
         local = local.substring(local.lastIndexOf('/') + 1)
                 .replaceAll("[\\p{Cntrl}\\p{Cf}]", "").trim();
@@ -588,29 +792,26 @@ final class VideoStore {
         return found;
     }
 
+    private static JSONObject libraryJson(long revision, List<Clip> clips) throws JSONException {
+        JSONArray items = new JSONArray();
+        for (Clip clip : clips) {
+            items.put(new JSONObject().put("id", clip.id).put("title", clip.title)
+                    .put("selected", clip.selected).put("size", clip.size)
+                    .put("durationUs", clip.durationUs).put("sourceSize", clip.sourceSize).put("image", clip.image));
+        }
+        return new JSONObject().put("revision", revision).put("clips", items);
+    }
+
     private void saveLibrary(List<Clip> next) throws IOException {
-        byte[] encoded;
         try {
-            JSONArray items = new JSONArray();
-            for (Clip clip : next) {
-                items.put(new JSONObject().put("id", clip.id).put("title", clip.title)
-                        .put("selected", clip.selected).put("size", clip.size)
-                        .put("durationUs", clip.durationUs).put("sourceSize", clip.sourceSize).put("image", clip.image));
-            }
-            encoded = new JSONObject().put("revision", revision + 1).put("clips", items)
-                    .toString().getBytes(StandardCharsets.UTF_8);
+            MigrationBackup.writeJson(library, libraryJson(revision + 1, next));
         } catch (JSONException error) {
             throw new IOException("无法保存视频列表", error);
         }
-        FileOutputStream output = library.startWrite();
-        try {
-            output.write(encoded);
-            output.getFD().sync();
-            library.finishWrite(output);
-        } catch (IOException | RuntimeException error) {
-            library.failWrite(output);
-            throw error;
-        }
+        applyLibrary(next);
+    }
+
+    private void applyLibrary(List<Clip> next) {
         clips = Collections.unmodifiableList(next);
         revision++;
         generation++;
