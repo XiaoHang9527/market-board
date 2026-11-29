@@ -22,6 +22,7 @@ public final class StoreRegression {
         File root = new File(args[0]);
         boolean videoOnly = args.length > 1 && "video".equals(args[1]);
         testFrameSelection();
+        testFrameRateMetadata();
         if (!videoOnly) testMenu(directory(root, "menus"));
         testVideos(directory(root, "videos"), new File(root, "sample.mp4"));
         String menu = videoOnly ? "" : "menu recovery, draft publication, backup/undo, ";
@@ -44,6 +45,25 @@ public final class StoreRegression {
             long timestamp = startUs + Math.round(frame * 1_000_000.0 / 60.0);
             require(fast.keep(timestamp) == (frame % 2 == 0), "even 60 to 30 fps decimation");
         }
+
+        VideoFrameSelection boundary = new VideoFrameSelection(30);
+        require(boundary.keep(0) && boundary.keep(58_200) && !boundary.keep(58_400)
+                && boundary.keep(75_000), "ignore nearly coincident frames across a slot boundary");
+
+        VideoFrameSelection compatible = VideoFrameSelection.compatibility();
+        require(compatible.frameRate == 30 && compatible.keep(0) && !compatible.keep(32_000)
+                && compatible.keep(66_667) && compatible.keep(100_000), "legacy frame timing fallback");
+    }
+
+    private static void testFrameRateMetadata() {
+        MediaFormat format = new MediaFormat();
+        require(LegacyVideoTranscoder.readFrameRate(format) == 0, "optional frame rate");
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, 50);
+        require(LegacyVideoTranscoder.readFrameRate(format) == 50, "integer frame rate");
+        format.setFloat(MediaFormat.KEY_FRAME_RATE, 59.94f);
+        require(LegacyVideoTranscoder.readFrameRate(format) == 60, "fractional frame rate");
+        format.setString(MediaFormat.KEY_FRAME_RATE, "unknown");
+        require(LegacyVideoTranscoder.readFrameRate(format) == 0, "unrecognized frame rate is optional");
     }
 
     private static void testMenu(File root) throws Exception {

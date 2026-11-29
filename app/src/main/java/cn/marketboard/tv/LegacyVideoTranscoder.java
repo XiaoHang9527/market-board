@@ -87,24 +87,52 @@ final class LegacyVideoTranscoder {
         }
         int width = sourceVideo.getInteger(MediaFormat.KEY_WIDTH);
         int height = sourceVideo.getInteger(MediaFormat.KEY_HEIGHT);
+        int declaredFrameRate = readFrameRate(sourceVideo);
         IOException exhausted = new IOException("Video conversion failed at every output size");
         boolean[] softwareAttempts = {false, true};
+        // Old TVs can accept the same resolution with the previous, more conservative frame timing.
+        boolean[] compatibilityAttempts = Build.VERSION.SDK_INT < Build.VERSION_CODES.N
+                ? new boolean[]{false, true} : new boolean[]{false};
         for (Size size : outputSizes(width, height)) {
             for (boolean software : softwareAttempts) {
-                checkActive(active);
-                try {
-                    convert(source, audioFile, audioStartUs, output, size, software, active);
-                    return checkOutput.inspect(output);
-                } catch (IOException | RuntimeException failure) {
-                    exhausted.addSuppressed(failure);
-                    if (output.exists() && !output.delete()) {
-                        throw new IOException("Could not clear partial conversion", exhausted);
+                for (boolean compatible : compatibilityAttempts) {
+                    checkActive(active);
+                    VideoFrameSelection selection = compatible ? VideoFrameSelection.compatibility()
+                            : new VideoFrameSelection(declaredFrameRate);
+                    String attempt = size + (software ? " software" : " platform")
+                            + (compatible ? " conservative frame timing" : " timeline frame timing")
+                            + ", source fps=" + declaredFrameRate;
+                    try {
+                        convert(source, audioFile, audioStartUs, output, size, software, active, selection);
+                        long durationUs = checkOutput.inspect(output);
+                        if (compatible) Log.i(TAG, "Video conversion accepted with " + attempt);
+                        return durationUs;
+                    } catch (IOException | RuntimeException failure) {
+                        exhausted.addSuppressed(failure);
+                        if (output.exists() && !output.delete()) {
+                            throw new IOException("Could not clear partial conversion", exhausted);
+                        }
+                        checkActive(active);
+                        Log.w(TAG, "Conversion attempt failed at " + attempt, failure);
                     }
-                    Log.w(TAG, "Conversion attempt failed at " + size + (software ? " (software encoder)" : ""), failure);
                 }
             }
         }
         throw exhausted;
+    }
+
+    static int readFrameRate(MediaFormat format) {
+        if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return 0;
+        try {
+            return Math.max(0, format.getInteger(MediaFormat.KEY_FRAME_RATE));
+        } catch (ClassCastException | NullPointerException ignored) {
+            try {
+                float rate = format.getFloat(MediaFormat.KEY_FRAME_RATE);
+                return rate > 0 && !Float.isInfinite(rate) ? Math.round(rate) : 0;
+            } catch (ClassCastException | NullPointerException unavailable) {
+                return 0;
+            }
+        }
     }
 
     static Set<Size> outputSizes(int width, int height) {
@@ -130,7 +158,8 @@ final class LegacyVideoTranscoder {
     }
 
     private static void convert(File source, File audioFile, long audioStartUs, File output, Size size,
-                                boolean software, VideoStore.Active active) throws IOException {
+                                boolean software, VideoStore.Active active, VideoFrameSelection selection)
+            throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         MediaExtractor audioExtractor = new MediaExtractor();
         MediaCodec decoder = null;
@@ -159,9 +188,6 @@ final class LegacyVideoTranscoder {
             MediaFormat format = MediaFormat.createVideoFormat(AVC, outputWidth, outputHeight);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            int declaredFrameRate = input.containsKey(MediaFormat.KEY_FRAME_RATE)
-                    ? input.getInteger(MediaFormat.KEY_FRAME_RATE) : 0;
-            VideoFrameSelection selection = new VideoFrameSelection(declaredFrameRate);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, selection.frameRate);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             boolean legacySoftware = software && Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
