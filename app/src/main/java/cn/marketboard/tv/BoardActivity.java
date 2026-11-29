@@ -1,7 +1,11 @@
 package cn.marketboard.tv;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ContentResolver;
+import android.content.res.AssetFileDescriptor;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -19,6 +23,8 @@ import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -41,7 +47,6 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -60,6 +65,7 @@ import java.net.Inet4Address;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -90,7 +96,16 @@ public final class BoardActivity extends Activity {
     private static final int REMOTE_GROUP_SIZE = 8;
     private static final String BOOKMARK_KEY = "phone_bookmark_key";
     private static final String LAST_UPDATE_CHECK_DAY = "last_update_check_day";
+    private static final long UPDATE_RETRY_MS = 5 * 60_000L;
+    private static final ExecutorService UPDATE_FILES = Executors.newSingleThreadExecutor(work ->
+            new Thread(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                work.run();
+            }, "update-files"));
     private static final int REQUEST_STORAGE_FOR_INSTALL = 1001;
+    private static final int REQUEST_LOCAL_MEDIA_FOLDER = 1002;
+    private static final int REQUEST_LEGACY_MEDIA_STORAGE = 1003;
+    private static final String LOCAL_MEDIA_FOLDER = "local_media_folder";
     /** 顶部状态条：已就绪用柔和的绿，未连线用待机灰。 */
     private static final int ONLINE = Color.rgb(126, 201, 148);
     private static final int IDLE = Color.rgb(120, 146, 130);
@@ -99,6 +114,7 @@ public final class BoardActivity extends Activity {
     private final LruCache<String, Bitmap> recipeImages = new LruCache<>(6);
     private final Runnable advancePrices = this::advancePricePage;
     private final ExecutorService imageLoader = Executors.newSingleThreadExecutor();
+    private final ExecutorService localMediaWorker = Executors.newSingleThreadExecutor();
     private final Runnable advanceImage = this::advanceImage;
     private final Runnable advanceRecipe = new Runnable() {
         @Override
@@ -122,12 +138,15 @@ public final class BoardActivity extends Activity {
                 refreshPhoneEditor(localAddress());
             }
             updateLinkStatus();
+            runUpdateTasks();
             handler.postDelayed(this, 5000);
         }
     };
 
     private MenuStore store;
     private VideoStore videos;
+    private CancellationSignal localMediaOperation;
+    private boolean localPickerPlayAfterSave;
     private LinearLayout featuredBar;
     private LinearLayout priceRows;
     private TextView priceStatus;
@@ -191,15 +210,17 @@ public final class BoardActivity extends Activity {
     private TextView syncBanner;
     private long linkSyncedUntil;
     private boolean checkingUpdate;
+    private long nextUpdateCheckAt;
+    private long nextDownloadAt;
     private AlertDialog updateCheckDialog;
+    private AlertDialog updateStatusDialog;
     private UpdateManager.DownloadControl updateDownload;
-    private boolean downloadReadyWhilePaused;
-    private boolean awaitingInstallPermission;
-    private boolean resumeDownloadAfterPermission;
+    private int updatePercent;
+    private String updateDownloadError;
     private UpdateManager.Manifest pendingUpdate;
-    private File pendingApk;
+    private boolean preparingInstall;
+    private File awaitingInstallPermission;
     private File pendingInstallApk;
-    private AlertDialog updateProgressDialog;
     private final Runnable hideSyncBanner = () -> {
         if (syncBanner == null) {
             return;
@@ -235,6 +256,8 @@ public final class BoardActivity extends Activity {
         bookmarkKey = getPreferences(MODE_PRIVATE).getString(BOOKMARK_KEY, null);
         videos = VideoStore.open(this);
         UpdateManager.loadExtraRoots(this);
+        pendingUpdate = UpdateManager.pending(this);
+        pruneUpdateFiles(pendingUpdate);
         DisplayMetrics display = getResources().getDisplayMetrics();
         scale = Math.min(display.widthPixels / 1920f, display.heightPixels / 1080f);
         buildBoard();
@@ -251,25 +274,16 @@ public final class BoardActivity extends Activity {
                 refreshPhoneEditor(localAddress());
             }
             updateLinkStatus();
-            if (awaitingInstallPermission) {
-                awaitingInstallPermission = false;
+            if (awaitingInstallPermission != null) {
+                File apk = awaitingInstallPermission;
+                awaitingInstallPermission = null;
                 if (hasInstallPermission()) {
-                    if (pendingApk != null) {
-                        showReadyToInstall(pendingApk);
-                    } else if (resumeDownloadAfterPermission && pendingUpdate != null) {
-                        resumeDownloadAfterPermission = false;
-                        startDownload(pendingUpdate);
-                    }
+                    launchInstaller(apk);
                 } else {
-                    resumeDownloadAfterPermission = false;
-                    toast("还没允许「安装未知应用」，允许后才能继续更新。");
+                    toast("还没允许「安装未知应用」，请允许后再开始安装。");
                 }
             }
-            if (downloadReadyWhilePaused) {
-                downloadReadyWhilePaused = false;
-                showReadyToInstall(pendingApk);
-            }
-            maybeCheckForUpdate();
+            runUpdateTasks();
             handler.postDelayed(checkBoard, 5000);
         }
     }
@@ -278,6 +292,7 @@ public final class BoardActivity extends Activity {
     protected void onPause() {
         boardVisible = false;
         dismissUpdateCheckDialog();
+        dismissDialog(updateStatusDialog);
         stopBoardVideo();
         handler.removeCallbacks(advanceRecipe);
         handler.removeCallbacks(advancePrices);
@@ -304,9 +319,11 @@ public final class BoardActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (updateDownload != null) cancelDownload(updateDownload);
+        if (updateDownload != null) updateDownload.cancel();
         handler.removeCallbacks(closeIdlePhoneEditor);
         imageLoader.shutdownNow();
+        if (localMediaOperation != null) localMediaOperation.cancel();
+        localMediaWorker.shutdownNow();
         closePhoneEditor();
         super.onDestroy();
     }
@@ -1243,18 +1260,22 @@ public final class BoardActivity extends Activity {
         actions.add(this::openRecipePicker);
         labels.add("播放与上传");
         actions.add(this::openVideoOptions);
+        labels.add("轮播列表");
+        actions.add(() -> openVideoPlaylist(false));
         if (!videos.snapshot().clips.isEmpty()) {
-
-            labels.add("轮播列表");
-            actions.add(() -> openVideoPlaylist(false));
             labels.add("视频声音");
             actions.add(this::openVideoAudioOptions);
             labels.add("轮播画面");
             actions.add(this::openVideoFrameOptions);
         }
-        labels.add(pendingUpdate == null ? "检查更新"
-                : "检查更新（新版 " + pendingUpdate.versionName + "）");
-        actions.add(() -> checkForUpdate(false));
+        labels.add(UpdateManager.preparedApk(this, pendingUpdate) != null
+                ? "更新已就绪 · v" + pendingUpdate.versionName
+                : updateDownload != null ? "正在下载更新"
+                : pendingUpdate == null ? "检查更新" : "有新版本 · v" + pendingUpdate.versionName);
+        actions.add(() -> {
+            if (pendingUpdate == null) checkForUpdate(false);
+            else showUpdateStatus();
+        });
         labels.add("备份与恢复");
         actions.add(this::openBackupHelp);
         if (menu.beforeImport != null) {
@@ -1318,12 +1339,24 @@ public final class BoardActivity extends Activity {
                 .setNeutralButton("扫码上传图片或视频", (ignored, which) -> openPhoneEditor(true));
         if (!state.playlist.isEmpty()) {
             dialog.setPositiveButton(state.playAction(), (ignored, which) -> switchVideoMode(true));
+        } else if (state.clips.isEmpty()) {
+            dialog.setPositiveButton("扫描文件夹", (ignored, which) -> openLocalFolder(true));
         }
         present(dialog.create());
     }
 
     private void openVideoPlaylist(boolean playAfterSave) {
         VideoStore.State state = videos.snapshot();
+        if (state.clips.isEmpty()) {
+            present(new AlertDialog.Builder(this)
+                    .setTitle("选择轮播内容")
+                    .setMessage("轮播库还没有内容。")
+                    .setNegativeButton("返回", null)
+                    .setNeutralButton("扫码上传", (dialog, which) -> openPhoneEditor(true))
+                    .setPositiveButton("扫描本地文件夹", (dialog, which) -> openLocalFolder(playAfterSave))
+                    .create());
+            return;
+        }
         String[] titles = new String[state.clips.size()];
         boolean[] checked = new boolean[state.clips.size()];
         for (int index = 0; index < state.clips.size(); index++) {
@@ -1333,6 +1366,7 @@ public final class BoardActivity extends Activity {
         }
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("选择轮播内容")
+                .setNeutralButton("扫描本地文件夹", (ignored, which) -> openLocalFolder(playAfterSave))
                 .setMultiChoiceItems(titles, checked, (ignored, index, selected) -> checked[index] = selected)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (ignored, which) -> {
@@ -1355,6 +1389,289 @@ public final class BoardActivity extends Activity {
                     }
                 }).create();
         present(dialog);
+    }
+
+    private void openLocalFolder(boolean playAfterSave) {
+        String saved = getPreferences(MODE_PRIVATE).getString(LOCAL_MEDIA_FOLDER, null);
+        if (saved == null) chooseLocalFolder(playAfterSave);
+        else scanLocalFolder(Uri.parse(saved), playAfterSave);
+    }
+
+    private void chooseLocalFolder(boolean playAfterSave) {
+        if (localMediaOperation != null) return;
+        localPickerPlayAfterSave = playAfterSave;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, REQUEST_LOCAL_MEDIA_FOLDER);
+        } catch (ActivityNotFoundException | SecurityException error) {
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                chooseLegacyStorage(playAfterSave);
+            } else {
+                showMessageDialog("无法打开文件夹", "这台电视没有可用的系统文件夹选择器。可用手机扫码上传。");
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_LOCAL_MEDIA_FOLDER || videos == null) return;
+        Uri folder = data == null ? null : data.getData();
+        if (resultCode != RESULT_OK || folder == null
+                || !ContentResolver.SCHEME_CONTENT.equals(folder.getScheme())) {
+            openVideoPlaylist(localPickerPlayAfterSave);
+            return;
+        }
+        rememberLocalFolder(folder, data.getFlags());
+        scanLocalFolder(folder, localPickerPlayAfterSave);
+    }
+
+    private void rememberLocalFolder(Uri folder, int flags) {
+        String previous = getPreferences(MODE_PRIVATE).getString(LOCAL_MEDIA_FOLDER, null);
+        if ((flags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+            try {
+                getContentResolver().takePersistableUriPermission(folder, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException error) {
+                Log.i("MarketBoardVideo", "Local folder has a temporary read grant");
+            }
+        }
+        if (folder.toString().equals(previous)) return;
+        if (previous != null) {
+            Uri oldFolder = Uri.parse(previous);
+            if (ContentResolver.SCHEME_CONTENT.equals(oldFolder.getScheme())) {
+                try {
+                    getContentResolver().releasePersistableUriPermission(oldFolder, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException ignored) {
+                    // The previous folder may only have had a temporary grant.
+                }
+            }
+        }
+        getPreferences(MODE_PRIVATE).edit().putString(LOCAL_MEDIA_FOLDER, folder.toString()).apply();
+    }
+
+    private void chooseLegacyStorage(boolean playAfterSave) {
+        localPickerPlayAfterSave = playAfterSave;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE},
+                    REQUEST_LEGACY_MEDIA_STORAGE);
+            return;
+        }
+        List<File> roots = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        File internal = Environment.getExternalStorageDirectory();
+        roots.add(internal);
+        names.add("电视内部存储");
+        String suffix = "/Android/data/" + getPackageName() + "/files";
+        for (File location : getExternalFilesDirs(null)) {
+            if (location == null || !location.getAbsolutePath().endsWith(suffix)) continue;
+            String path = location.getAbsolutePath();
+            File root = new File(path.substring(0, path.length() - suffix.length()));
+            if (roots.contains(root) || root.equals(new File("/"))) continue;
+            roots.add(root);
+            names.add("外接存储 · " + root.getName());
+        }
+        present(new AlertDialog.Builder(this)
+                .setTitle("选择存储位置")
+                .setItems(names.toArray(new String[0]), (dialog, index) -> {
+                    File root = roots.get(index);
+                    browseLegacyFolder(root, root, playAfterSave);
+                })
+                .setNegativeButton("返回", (dialog, which) -> openVideoPlaylist(playAfterSave))
+                .create());
+    }
+
+    private void browseLegacyFolder(File root, File folder, boolean playAfterSave) {
+        if (localMediaOperation != null) return;
+        CancellationSignal cancel = new CancellationSignal();
+        localMediaOperation = cancel;
+        AlertDialog progress = showLocalMediaProgress("读取目录", "正在查找文件夹…", cancel);
+        localMediaWorker.execute(() -> {
+            File[] children;
+            try {
+                children = folder.listFiles(file -> file.isDirectory() && !file.isHidden());
+                if (children != null) {
+                    Arrays.sort(children, (left, right) -> String.CASE_INSENSITIVE_ORDER
+                            .compare(left.getName(), right.getName()));
+                }
+            } catch (SecurityException error) {
+                Log.w("MarketBoardVideo", "Cannot list legacy storage", error);
+                children = null;
+            }
+            File[] result = children;
+            handler.post(() -> {
+                localMediaOperation = null;
+                dismissDialog(progress);
+                if (!boardVisible || isFinishing() || isDestroyed() || cancel.isCanceled()) return;
+                if (result == null) {
+                    showMessageDialog("无法读取文件夹", "请确认存储已连接，或重新选择存储位置。");
+                } else {
+                    showLegacyFolders(root, folder, result, playAfterSave);
+                }
+            });
+        });
+    }
+
+    private void showLegacyFolders(File root, File folder, File[] children, boolean playAfterSave) {
+        String[] names = new String[children.length];
+        for (int index = 0; index < children.length; index++) names[index] = children[index].getName();
+        present(new AlertDialog.Builder(this)
+                .setTitle(folder.equals(root) ? "选择文件夹" : folder.getName())
+                .setItems(names, (dialog, index) -> browseLegacyFolder(root, children[index], playAfterSave))
+                .setNegativeButton("返回上一级", (dialog, which) -> {
+                    if (folder.equals(root)) chooseLegacyStorage(playAfterSave);
+                    else browseLegacyFolder(root, folder.getParentFile(), playAfterSave);
+                })
+                .setPositiveButton("扫描此文件夹", (dialog, which) -> {
+                    Uri uri = Uri.fromFile(folder);
+                    rememberLocalFolder(uri, 0);
+                    scanLocalFolder(uri, playAfterSave);
+                }).create());
+    }
+
+    private void scanLocalFolder(Uri folder, boolean playAfterSave) {
+        if (localMediaOperation != null) return;
+        CancellationSignal cancel = new CancellationSignal();
+        localMediaOperation = cancel;
+        AlertDialog progress = showLocalMediaProgress("扫描文件夹", "正在查找图片和视频…", cancel);
+        ContentResolver resolver = getContentResolver();
+        localMediaWorker.execute(() -> {
+            List<LocalMediaFolder.Entry> entries = new ArrayList<>();
+            boolean success = false;
+            try {
+                for (LocalMediaFolder.Entry entry : LocalMediaFolder.scan(resolver, folder, cancel)) {
+                    if (!videos.hasLocalImport(entry.id)) entries.add(entry);
+                }
+                success = true;
+            } catch (IOException | RuntimeException error) {
+                if (!cancel.isCanceled()) Log.w("MarketBoardVideo", "Local folder scan failed", error);
+            }
+            boolean scanned = success;
+            handler.post(() -> {
+                localMediaOperation = null;
+                dismissDialog(progress);
+                if (!boardVisible || isFinishing() || isDestroyed() || cancel.isCanceled()) return;
+                if (scanned && !entries.isEmpty()) {
+                    showLocalMediaFiles(entries, playAfterSave);
+                } else {
+                    present(new AlertDialog.Builder(this)
+                            .setTitle(scanned ? "没有可导入的新文件" : "无法读取文件夹")
+                            .setMessage(scanned ? "可把新文件放进所选文件夹后再扫描。"
+                                    : "请确认存储仍连接，或重新选择文件夹。")
+                            .setNegativeButton("返回轮播列表", (dialog, which) -> openVideoPlaylist(playAfterSave))
+                            .setPositiveButton("更换文件夹", (dialog, which) -> chooseLocalFolder(playAfterSave))
+                            .create());
+                }
+            });
+        });
+    }
+
+    private AlertDialog showLocalMediaProgress(String title, String message, CancellationSignal cancel) {
+        AlertDialog progress = new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("取消", (dialog, which) -> cancel.cancel()).create();
+        progress.setOnCancelListener(dialog -> cancel.cancel());
+        present(progress);
+        return progress;
+    }
+
+    private void showLocalMediaFiles(List<LocalMediaFolder.Entry> entries, boolean playAfterSave) {
+        int slots = VideoStore.MAX_VIDEOS - videos.snapshot().clips.size();
+        if (slots <= 0) {
+            showMessageDialog("轮播库已满", "请先从手机管理页删除用不到的文件，再导入。");
+            return;
+        }
+        String[] names = new String[entries.size()];
+        boolean[] checked = new boolean[entries.size()];
+        for (int index = 0; index < entries.size(); index++) {
+            LocalMediaFolder.Entry entry = entries.get(index);
+            names[index] = (entry.image ? "图片 · " : "视频 · ") + entry.name;
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("选择要导入的文件 · 可导入 " + slots + " 个")
+                .setMultiChoiceItems(names, checked, (window, index, selected) -> {
+                    checked[index] = selected;
+                    int count = 0;
+                    for (boolean item : checked) if (item) count++;
+                    AlertDialog current = (AlertDialog) window;
+                    if (count > slots) {
+                        checked[index] = false;
+                        current.getListView().setItemChecked(index, false);
+                        count--;
+                        toast("当前最多还可导入 " + slots + " 个文件。");
+                    }
+                    current.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(count > 0);
+                })
+                .setNegativeButton("返回", (window, which) -> openVideoPlaylist(playAfterSave))
+                .setNeutralButton("更换文件夹", (window, which) -> chooseLocalFolder(playAfterSave))
+                .setPositiveButton("导入", (window, which) -> {
+                    List<LocalMediaFolder.Entry> selected = new ArrayList<>();
+                    for (int index = 0; index < checked.length; index++) {
+                        if (checked[index]) selected.add(entries.get(index));
+                    }
+                    importLocalMedia(selected, playAfterSave);
+                }).create();
+        present(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+    }
+
+    private void importLocalMedia(List<LocalMediaFolder.Entry> chosen, boolean playAfterSave) {
+        if (localMediaOperation != null || chosen.isEmpty()) return;
+        CancellationSignal cancel = new CancellationSignal();
+        localMediaOperation = cancel;
+        AlertDialog progress = showLocalMediaProgress("导入到轮播库", "正在准备…", cancel);
+        ContentResolver resolver = getContentResolver();
+        localMediaWorker.execute(() -> {
+            int saved = 0;
+            List<String> failures = new ArrayList<>();
+            for (int index = 0; index < chosen.size() && !cancel.isCanceled(); index++) {
+                LocalMediaFolder.Entry entry = chosen.get(index);
+                int position = index + 1;
+                handler.post(() -> {
+                    if (progress.isShowing() && !cancel.isCanceled()) {
+                        progress.setMessage("正在处理 " + position + " / " + chosen.size() + "\n" + entry.name);
+                    }
+                });
+                try (AssetFileDescriptor file = resolver.openAssetFileDescriptor(entry.uri, "r", cancel)) {
+                    if (file == null) throw new IOException("无法打开文件");
+                    long length = file.getLength();
+                    try (InputStream stream = file.createInputStream()) {
+                        if (videos.receiveLocal(stream, length, entry.name, entry.id, () -> !cancel.isCanceled())) {
+                            saved++;
+                        }
+                    }
+                } catch (VideoStore.Rejected error) {
+                    failures.add(entry.name + "\n" + error.getMessage());
+                } catch (VideoStore.UploadBusy error) {
+                    failures.add("电视正在接收其他文件。未处理的文件可以稍后重新扫描。");
+                    break;
+                } catch (IOException | RuntimeException error) {
+                    if (cancel.isCanceled()) break;
+                    Log.w("MarketBoardVideo", "Could not import local media", error);
+                    failures.add(entry.name + "\n无法读取或保存，请检查存储是否仍连接。");
+                }
+            }
+            int imported = saved;
+            handler.post(() -> {
+                localMediaOperation = null;
+                dismissDialog(progress);
+                if (isFinishing() || isDestroyed()) return;
+                refreshRightPanel();
+                if (!boardVisible) return;
+                String summary = "已导入 " + imported + " 个文件。";
+                if (cancel.isCanceled()) {
+                    toast("已取消。" + summary);
+                    return;
+                }
+                StringBuilder message = new StringBuilder(summary);
+                for (String failure : failures) message.append("\n\n").append(failure);
+                present(new AlertDialog.Builder(this).setTitle("导入结果").setMessage(message.toString())
+                        .setPositiveButton("选择轮播内容", (dialog, which) -> openVideoPlaylist(playAfterSave))
+                        .setNegativeButton("返回", null).create());
+            });
+        });
     }
 
     private void openVideoAudioOptions() {
@@ -1603,13 +1920,19 @@ public final class BoardActivity extends Activity {
         present(dialog);
     }
 
-    private void maybeCheckForUpdate() {
-        String today = MenuStore.today();
-        if (today.equals(getPreferences(MODE_PRIVATE).getString(LAST_UPDATE_CHECK_DAY, ""))) {
-            return;
+    private void runUpdateTasks() {
+        if (!boardVisible || preparingInstall || awaitingInstallPermission != null
+                || pendingInstallApk != null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!checkingUpdate && now >= nextUpdateCheckAt
+                && !MenuStore.today().equals(getPreferences(MODE_PRIVATE)
+                .getString(LAST_UPDATE_CHECK_DAY, ""))) {
+            checkForUpdate(true);
         }
-        // 先不记“今天已查过”：检查成功（无论有没有新版）才记，失败的话下次启动会再试一次。
-        checkForUpdate(true);
+        if (updateDownload != null && videos.isReceivingMedia()) {
+            updateDownload.cancel();
+        }
+        maybeDownloadUpdate();
     }
 
     /** 静默检查成功后记下当天，避免一天反复请求。 */
@@ -1618,7 +1941,7 @@ public final class BoardActivity extends Activity {
                 .putString(LAST_UPDATE_CHECK_DAY, MenuStore.today()).apply();
     }
 
-    /** 检查更新。静默模式只在发现新版本时轻提示，不打断顾客屏。 */
+    /** 手动检查可接续在后台运行的同一次请求。 */
     private void checkForUpdate(boolean silent) {
         if (!silent && (updateCheckDialog == null || !updateCheckDialog.isShowing())) {
             updateCheckDialog = new AlertDialog.Builder(this)
@@ -1633,6 +1956,7 @@ public final class BoardActivity extends Activity {
             return;
         }
         checkingUpdate = true;
+        nextUpdateCheckAt = SystemClock.elapsedRealtime() + UPDATE_RETRY_MS;
         new Thread(() -> {
             try {
                 UpdateManager.Manifest manifest = UpdateManager.fetch(BuildConfig.UPDATE_MANIFEST_URL);
@@ -1648,11 +1972,12 @@ public final class BoardActivity extends Activity {
         checkingUpdate = false;
         boolean showResult = boardVisible && updateCheckDialog != null && updateCheckDialog.isShowing();
         dismissUpdateCheckDialog();
-        if (isFinishing() || isDestroyed()) {
+        if (!boardVisible || isFinishing() || isDestroyed() || preparingInstall
+                || awaitingInstallPermission != null || pendingInstallApk != null) {
             return;
         }
         if (error == null) {
-            onUpdateManifest(manifest, !showResult);
+            onUpdateManifest(manifest, showResult);
         } else if (showResult) {
             AlertDialog dialog = new AlertDialog.Builder(this)
                     .setTitle("检查更新失败")
@@ -1692,167 +2017,181 @@ public final class BoardActivity extends Activity {
         return "请检查电视网络后重试；菜牌照常显示，不影响营业。";
     }
 
-    private void onUpdateManifest(UpdateManager.Manifest manifest, boolean silent) {
+    private void onUpdateManifest(UpdateManager.Manifest manifest, boolean showResult) {
         markUpdateCheckedToday();
         Log.i("MarketBoardUpdate", "Manifest version " + manifest.versionName
                 + " (" + manifest.versionCode + "), current " + BuildConfig.VERSION_CODE);
-        if (manifest.versionCode <= BuildConfig.VERSION_CODE) {
-            pendingUpdate = null;
-            if (!silent) {
-                showMessageDialog("已是最新版本", "当前版本 v" + BuildConfig.VERSION_NAME + "。");
-            }
-            return;
+        UpdateManager.Manifest next = manifest.versionCode > BuildConfig.VERSION_CODE ? manifest : null;
+        boolean changed = pendingUpdate == null ? next != null : !pendingUpdate.sameApk(next);
+        pendingUpdate = next;
+        UpdateManager.remember(this, next);
+        if (changed) {
+            if (updateDownload != null) updateDownload.cancel();
+            nextDownloadAt = 0;
+            updateDownloadError = null;
+            pruneUpdateFiles(next);
         }
-        pendingUpdate = manifest;
-        if (silent) {
-            if (boardVisible) {
-                toast("发现新版本 " + manifest.versionName + "，在「管理 → 检查更新」里更新");
-            }
-            return;
+        maybeDownloadUpdate();
+        if (showResult && next != null) {
+            showUpdateStatus();
+        } else if (showResult) {
+            showMessageDialog("已是最新版本", "当前版本 v" + BuildConfig.VERSION_NAME + "。");
         }
-        StringBuilder message = new StringBuilder();
-        message.append("当前版本：v").append(BuildConfig.VERSION_NAME)
-                .append("\n新版本：v").append(manifest.versionName)
-                .append("（").append(formatSize(manifest.size)).append("）");
-        if (!manifest.notes.isEmpty()) {
-            message.append("\n\n").append(manifest.notes);
-        }
-        message.append("\n\n下载后需要你在电视上用遥控器点「安装」。");
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("发现新版本")
-                .setMessage(message.toString())
-                .setNegativeButton("稍后再说", null)
-                .setPositiveButton("下载并安装", (dialogInterface, which) -> startDownload(manifest))
-                .create();
-        present(dialog);
+        refreshUpdateStatus();
     }
 
-    private void startDownload(UpdateManager.Manifest manifest) {
-        if (updateDownload != null) {
-            toast(updateDownload.isCancelled() ? "正在停止上次下载，请稍候。" : "正在下载更新。");
-            return;
-        }
-        resumeDownloadAfterPermission = false;
-        if (!hasInstallPermission()) {
-            pendingUpdate = manifest;
-            resumeDownloadAfterPermission = true;
-            askInstallPermission(manifest);
-            return;
-        }
-        cleanUpdateCache();
+    private void pruneUpdateFiles(UpdateManager.Manifest manifest) {
+        Context context = getApplicationContext();
+        UPDATE_FILES.execute(() -> {
+            UpdateManager.prune(context, manifest);
+            cleanUpdateDirectory(new File(context.getCacheDir(), "updates"), null);
+        });
+    }
+
+    private void maybeDownloadUpdate() {
+        UpdateManager.Manifest manifest = pendingUpdate;
+        if (!boardVisible || manifest == null || updateDownload != null || preparingInstall
+                || videos.isReceivingMedia() || SystemClock.elapsedRealtime() < nextDownloadAt
+                || UpdateManager.preparedApk(this, manifest) != null) return;
+
         UpdateManager.DownloadControl task = new UpdateManager.DownloadControl();
         updateDownload = task;
-        LinearLayout content = column();
-        content.setPadding(px(46), px(18), px(46), px(4));
-        TextView progressText = text("正在下载 v" + manifest.versionName + "…", 24, PAPER, false);
-        content.addView(progressText, new LinearLayout.LayoutParams(-1, -2));
-        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        LinearLayout.LayoutParams barArea = new LinearLayout.LayoutParams(-1, px(40));
-        barArea.topMargin = px(14);
-        content.addView(progressBar, barArea);
-        updateProgressDialog = new AlertDialog.Builder(this)
-                .setTitle("下载更新")
-                .setView(content)
-                .setNegativeButton("取消", (dialogInterface, which) -> cancelDownload(task))
-                .create();
-        updateProgressDialog.setOnCancelListener(dialogInterface -> cancelDownload(task));
-        present(updateProgressDialog);
-        new Thread(() -> {
+        updatePercent = 0;
+        updateDownloadError = null;
+        refreshUpdateStatus();
+        Context context = getApplicationContext();
+        UPDATE_FILES.execute(() -> {
+            String failure = null;
             try {
-                File apk = UpdateManager.download(manifest, new File(getCacheDir(), "updates"),
-                        percent -> handler.post(() -> {
-                            if (updateDownload != task || task.isCancelled()) return;
-                            progressBar.setProgress(percent);
-                            progressText.setText("正在下载 v" + manifest.versionName + "… " + percent + "%");
-                        }), task);
-                handler.post(() -> finishDownload(task, manifest, apk));
-            } catch (UpdateManager.CancelledException cancelled) {
-                handler.post(() -> finishDownload(task, manifest, null));
-            } catch (Exception error) {
-                Log.w("MarketBoardUpdate", "Download failed", error);
-                handler.post(() -> finishDownload(task, manifest, null));
+                if (!videos.isReceivingMedia()) {
+                    UpdateManager.download(context, manifest, percent -> handler.post(() -> {
+                        if (updateDownload != task || task.isCancelled()) return;
+                        updatePercent = percent;
+                        refreshUpdateStatus();
+                    }), task);
+                }
+            } catch (UpdateManager.CancelledException ignored) {
+                // The app closed or a newer manifest replaced this task.
+            } catch (UpdateManager.UpdateException error) {
+                failure = error.getMessage();
+                Log.w("MarketBoardUpdate", "Background download could not be verified", error);
+            } catch (IOException | RuntimeException error) {
+                failure = "下载失败，稍后自动重试。";
+                Log.w("MarketBoardUpdate", "Background download failed", error);
             }
-        }, "update-download").start();
+            String result = failure;
+            handler.post(() -> finishDownload(task, manifest, result));
+        });
     }
 
-    private void cancelDownload(UpdateManager.DownloadControl task) {
-        if (updateDownload == task) {
-            task.cancel();
-            dismissDownloadDialog();
-        }
-    }
-
-    private void finishDownload(UpdateManager.DownloadControl task, UpdateManager.Manifest manifest, File apk) {
-        if (updateDownload != task || isFinishing() || isDestroyed()) {
-            if (apk != null) apk.delete();
-            return;
-        }
+    private void finishDownload(UpdateManager.DownloadControl task, UpdateManager.Manifest manifest,
+                                String failure) {
+        if (updateDownload != task || isFinishing() || isDestroyed()) return;
         updateDownload = null;
-        dismissDownloadDialog();
-        if (task.isCancelled()) {
-            if (apk != null) apk.delete();
-            if (boardVisible) toast("已取消下载");
-        } else if (apk != null) {
-            onApkDownloaded(apk, manifest);
-        } else if (boardVisible) {
-            toast("下载失败，请检查电视网络后重试。");
+        if (!task.isCancelled() && manifest.sameApk(pendingUpdate) && failure != null) {
+            updateDownloadError = failure;
+            nextDownloadAt = SystemClock.elapsedRealtime() + UPDATE_RETRY_MS;
         }
+        refreshUpdateStatus();
     }
 
-    /** 下载前清掉缓存和旧版安装器传递目录里的旧安装包。 */
-    private void cleanUpdateCache() {
-        cleanUpdateDirectory(new File(getCacheDir(), "updates"), pendingApk);
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-            cleanUpdateDirectory(getExternalFilesDir("updates"), null);
-        }
-    }
-
-    private void cleanUpdateDirectory(File dir, File keep) {
-        if (dir == null) {
+    private void showUpdateStatus() {
+        if (pendingUpdate == null) {
+            checkForUpdate(false);
             return;
         }
-        File[] files = dir.listFiles();
-        if (files == null) {
-            return;
-        }
-        for (File file : files) {
-            if (file.equals(keep) || !file.isFile()
-                    || !(file.getName().endsWith(".apk") || file.getName().endsWith(".apk.part"))) {
-                continue;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("软件更新")
+                .setMessage("")
+                .setNegativeButton("返回", null)
+                .setNeutralButton("检查新版", (ignored, which) -> checkForUpdate(false))
+                .setPositiveButton("开始安装", null)
+                .create();
+        updateStatusDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (updateStatusDialog == dialog) updateStatusDialog = null;
+        });
+        present(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            File apk = UpdateManager.preparedApk(this, pendingUpdate);
+            if (apk != null) {
+                dialog.dismiss();
+                prepareInstall(apk, pendingUpdate);
+            } else {
+                nextDownloadAt = 0;
+                maybeDownloadUpdate();
             }
-            if (!file.delete()) {
+        });
+        refreshUpdateStatus();
+    }
+
+    private void refreshUpdateStatus() {
+        AlertDialog dialog = updateStatusDialog;
+        if (dialog == null || !dialog.isShowing()) return;
+        UpdateManager.Manifest manifest = pendingUpdate;
+        if (manifest == null) {
+            dialog.dismiss();
+            return;
+        }
+        boolean ready = UpdateManager.preparedApk(this, manifest) != null;
+        String status;
+        if (ready) status = "更新已就绪。开始安装后，请在系统界面确认。";
+        else if (updateDownload != null) status = updatePercent == 100
+                ? "正在校验安装包…" : "正在后台下载 · " + updatePercent + "%";
+        else if (videos.isReceivingMedia()) status = "媒体正在上传或处理，完成后会下载更新。";
+        else status = updateDownloadError == null ? "等待下载…" : updateDownloadError;
+
+        String message = "当前版本 v" + BuildConfig.VERSION_NAME
+                + "\n新版本 v" + manifest.versionName + "（" + formatSize(manifest.size) + "）"
+                + "\n\n" + status;
+        if (!manifest.notes.isEmpty()) message += "\n\n" + manifest.notes;
+        dialog.setMessage(message);
+        Button action = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        action.setText(ready ? "开始安装" : updateDownloadError == null ? "开始下载" : "重试下载");
+        action.setEnabled(ready || updateDownload == null && !videos.isReceivingMedia());
+    }
+
+    private void prepareInstall(File apk, UpdateManager.Manifest manifest) {
+        if (preparingInstall) return;
+        preparingInstall = true;
+        Context context = getApplicationContext();
+        UPDATE_FILES.execute(() -> {
+            boolean valid = false;
+            try {
+                valid = UpdateManager.verifyPrepared(context, apk, manifest);
+            } catch (IOException | UpdateManager.UpdateException | RuntimeException error) {
+                Log.w("MarketBoardUpdate", "Could not verify cached update", error);
+            }
+            if (!valid && !apk.delete()) Log.w("MarketBoardUpdate", "Cannot remove bad update");
+            boolean verified = valid;
+            handler.post(() -> {
+                preparingInstall = false;
+                if (!boardVisible || isFinishing() || isDestroyed() || !manifest.sameApk(pendingUpdate)) return;
+                if (!verified) {
+                    updateDownloadError = "安装包校验失败，正在重新获取。";
+                    nextDownloadAt = 0;
+                    maybeDownloadUpdate();
+                    showUpdateStatus();
+                } else if (hasInstallPermission()) {
+                    launchInstaller(apk);
+                } else {
+                    askInstallPermission(apk);
+                }
+            });
+        });
+    }
+
+    private static void cleanUpdateDirectory(File dir, File keep) {
+        if (dir == null) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (!file.equals(keep) && file.isFile()
+                    && (file.getName().endsWith(".apk") || file.getName().endsWith(".apk.part"))
+                    && !file.delete()) {
                 Log.w("MarketBoardUpdate", "Cannot delete " + file.getName());
             }
         }
-    }
-
-    private void onApkDownloaded(File apk, UpdateManager.Manifest manifest) {
-        if (!UpdateManager.verifyApk(this, apk, manifest)) {
-            apk.delete();
-            toast("安装包校验失败，已删除，请重新下载。");
-            return;
-        }
-        pendingApk = apk;
-        if (!hasInstallPermission()) {
-            askInstallPermission(manifest);
-            return;
-        }
-        if (boardVisible) {
-            showReadyToInstall(apk);
-        } else {
-            downloadReadyWhilePaused = true;
-        }
-    }
-
-    private void showReadyToInstall(File apk) {
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("可以安装了")
-                .setMessage("请在系统安装界面选择「安装」或「继续更新」。如果装好后仍停在系统界面，请选择「打开」，或从电视应用列表打开菜摊菜牌。")
-                .setNegativeButton("稍后", null)
-                .setPositiveButton("开始安装", (dialogInterface, which) -> launchInstaller(apk))
-                .create();
-        present(dialog);
     }
 
     private void launchInstaller(File apk) {
@@ -1888,7 +2227,7 @@ public final class BoardActivity extends Activity {
         }
         File shared = copyForLegacyInstaller(apk);
         if (shared == null) {
-            toast("这台电视无法应用内安装，请用 U 盘装最新版。");
+            toast("无法准备安装包，请检查电视存储空间，或用 U 盘安装。");
             return;
         }
         Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -1905,6 +2244,14 @@ public final class BoardActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_LEGACY_MEDIA_STORAGE) {
+            if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                chooseLegacyStorage(localPickerPlayAfterSave);
+            } else {
+                showMessageDialog("无法访问本地存储", "允许菜牌读取文件后可扫描文件夹，也可用手机扫码上传。");
+            }
+            return;
+        }
         if (requestCode != REQUEST_STORAGE_FOR_INSTALL) {
             return;
         }
@@ -1928,6 +2275,8 @@ public final class BoardActivity extends Activity {
         if (!directory.exists() && !directory.mkdirs()) {
             return null;
         }
+        cleanUpdateDirectory(directory, null);
+        if (directory.getUsableSpace() < apk.length()) return null;
         File target = new File(directory, apk.getName());
         try (InputStream input = new java.io.FileInputStream(apk);
              java.io.FileOutputStream output = new java.io.FileOutputStream(target)) {
@@ -1950,19 +2299,19 @@ public final class BoardActivity extends Activity {
                 || getPackageManager().canRequestPackageInstalls();
     }
 
-    private void askInstallPermission(UpdateManager.Manifest manifest) {
-        pendingUpdate = manifest;
+    private void askInstallPermission(File apk) {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("先允许安装应用")
                 .setMessage("请打开「设置 → 应用 → 菜摊菜牌 → 允许安装未知应用」，"
                         + "开启后回到菜牌，会继续安装。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("去设置", (dialogInterface, which) -> {
-                    awaitingInstallPermission = true;
+                    awaitingInstallPermission = apk;
                     try {
                         startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 Uri.parse("package:" + getPackageName())));
                     } catch (Exception error) {
+                        awaitingInstallPermission = null;
                         toast("请手动到系统设置里打开“允许安装未知应用”。");
                     }
                 })
@@ -1977,11 +2326,6 @@ public final class BoardActivity extends Activity {
                 .setPositiveButton("返回", null)
                 .create();
         present(dialog);
-    }
-
-    private void dismissDownloadDialog() {
-        dismissDialog(updateProgressDialog);
-        updateProgressDialog = null;
     }
 
     private void dismissDialog(AlertDialog dialog) {

@@ -385,6 +385,10 @@ final class VideoStore {
 
     long migrationFreeBytes() { return diskAvailableBytes(); }
 
+    boolean isReceivingMedia() {
+        return uploading.get();
+    }
+
     boolean beginMigration() { return uploading.compareAndSet(false, true); }
 
     void endMigration() { uploading.set(false); }
@@ -512,12 +516,27 @@ final class VideoStore {
     }
 
     boolean receive(InputStream input, long length, String filename, String uploadId, Active connection) throws IOException {
+        return receive(input, length, filename, uploadId, connection, false);
+    }
+
+    boolean receiveLocal(InputStream input, long length, String filename, String id, Active active) throws IOException {
+        return receive(input, length, filename, id, active, true);
+    }
+
+    synchronized boolean hasLocalImport(String id) {
+        Clip clip = findClip(id);
+        return clip != null && clip.isIntact();
+    }
+
+    private boolean receive(InputStream input, long length, String filename, String uploadId, Active connection,
+                            boolean local) throws IOException {
+        boolean unknownLength = local && length < 0;
         boolean imageName = UploadedImage.isImageName(filename);
         if (imageName && length > UploadedImage.MAX_BYTES) throw imageTooLarge();
         if (uploadId != null && !validUploadId(uploadId)) {
             throw new Rejected("上传编号无效，请重新选择视频。");
         }
-        if (length <= 0) {
+        if (!unknownLength && length <= 0) {
             throw new Rejected("请选择一个非空文件。");
         }
         UploadJob job = new UploadJob(uploadId, connection);
@@ -533,6 +552,7 @@ final class VideoStore {
                 Clip received = findClip(uploadId);
                 replay = received != null;
                 if (received != null) {
+                    if (local && received.isIntact()) return false;
                     if (received.sourceSize != length || !received.title.equals(title) || !received.isIntact()) {
                         throw new Rejected("这次上传与已保存的文件不一致，请重新选择文件。");
                     }
@@ -558,7 +578,11 @@ final class VideoStore {
                 throw insufficientVideoSpace();
             }
             try (FileOutputStream output = new FileOutputStream(staging)) {
-                copyUpload(input, output, length, job);
+                if (unknownLength) {
+                    length = copyLocalFile(input, output, diskSpace, imageName, job);
+                } else {
+                    copyUpload(input, output, length, job);
+                }
                 output.getFD().sync();
             }
             if (job.cancelled) throw new UploadCancelled();
@@ -662,6 +686,27 @@ final class VideoStore {
             if (output != null) output.write(buffer, 0, count);
             remaining -= count;
         }
+    }
+
+    /** Some storage providers can only report the file length once their stream has been read. */
+    private static long copyLocalFile(InputStream input, OutputStream output, long diskSpace, boolean image,
+                                      Active active) throws IOException {
+        long limit = image ? Math.min(diskSpace, UploadedImage.MAX_BYTES) : diskSpace - MIN_VIDEO_WORK_BYTES;
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0;
+        while (true) {
+            if (!active.isActive()) throw new IOException("已取消导入");
+            int count = input.read(buffer);
+            if (count < 0) break;
+            if (count > limit - total) {
+                if (image && limit == UploadedImage.MAX_BYTES) throw imageTooLarge();
+                throw image ? insufficientSpace() : insufficientVideoSpace();
+            }
+            output.write(buffer, 0, count);
+            total += count;
+        }
+        if (total == 0) throw new Rejected("请选择一个非空文件。");
+        return total;
     }
 
     private void syncDirectory() throws ErrnoException {

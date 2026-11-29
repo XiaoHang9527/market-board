@@ -10,10 +10,9 @@ import android.os.ParcelFileDescriptor;
 import java.io.File;
 import java.io.FileNotFoundException;
 
-/** 把下载到缓存目录的更新包以 content:// 形式交给系统安装器（Android 7+ 不允许 file://）。 */
+/** 把保存在应用私有目录的更新包以 content:// 形式交给系统安装器（Android 7+ 不允许 file://）。 */
 public final class UpdateFileProvider extends ContentProvider {
     static final String AUTHORITY = "cn.marketboard.tv.updatefiles";
-    private static final String DIRECTORY = "updates";
 
     static Uri uriFor(Context context, File apk) {
         return new Uri.Builder().scheme("content").authority(AUTHORITY)
@@ -66,9 +65,9 @@ public final class UpdateFileProvider extends ContentProvider {
             return null;
         }
         String name = uri.getLastPathSegment();
-        if (name == null || name.isEmpty() || name.contains("/") || name.contains("..")) {
+        if (name == null || !name.matches("market-board-[1-9][0-9]*-[0-9a-f]{64}\\.apk")) {
             return null;
         }
-        return new File(new File(context.getCacheDir(), DIRECTORY), name);
+        return new File(UpdateManager.directory(context), name);
     }
 }

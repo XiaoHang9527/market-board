@@ -42,6 +42,8 @@ import javax.net.ssl.X509TrustManager;
  */
 final class UpdateManager {
     private static final String TAG = "MarketBoardUpdate";
+    private static final String PREFS = "app_updates";
+    private static final String MANIFEST = "pending_manifest";
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final int MIRROR_CONNECT_TIMEOUT_MS = 8_000;
@@ -106,15 +108,22 @@ final class UpdateManager {
         final long size;
         final String sha256;
         final String notes;
+        final String json;
+
+        boolean sameApk(Manifest other) {
+            return other != null && versionCode == other.versionCode
+                    && size == other.size && sha256.equals(other.sha256);
+        }
 
         Manifest(int versionCode, String versionName, String apkUrl, long size,
-                 String sha256, String notes) {
+                 String sha256, String notes, String json) {
             this.versionCode = versionCode;
             this.versionName = versionName;
             this.apkUrl = apkUrl;
             this.size = size;
             this.sha256 = sha256;
             this.notes = notes;
+            this.json = json;
         }
     }
 
@@ -184,21 +193,79 @@ final class UpdateManager {
                     || apkUrl.startsWith("http://"))) {
                 throw new UpdateException("版本清单格式不对");
             }
-            return new Manifest(versionCode, versionName, apkUrl, size, sha256, notes);
+            return new Manifest(versionCode, versionName, apkUrl, size, sha256, notes, body);
         } catch (JSONException error) {
             throw new UpdateException("版本清单无法读取");
         }
     }
 
-    static File download(Manifest manifest, File directory, ProgressListener listener,
+    static Manifest pending(Context context) {
+        String saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(MANIFEST, null);
+        if (saved != null) {
+            try {
+                Manifest manifest = parse(saved);
+                if (manifest.versionCode > BuildConfig.VERSION_CODE) return manifest;
+            } catch (UpdateException error) {
+                Log.w(TAG, "Ignoring invalid saved update manifest", error);
+            }
+            remember(context, null);
+        }
+        return null;
+    }
+
+    static void remember(Context context, Manifest manifest) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(MANIFEST, manifest == null ? null : manifest.json).apply();
+    }
+
+    static File directory(Context context) {
+        return new File(context.getNoBackupFilesDir(), "updates");
+    }
+
+    private static File readyFile(Context context, Manifest manifest) {
+        return new File(directory(context), "market-board-" + manifest.versionCode
+                + "-" + manifest.sha256 + ".apk");
+    }
+
+    static File preparedApk(Context context, Manifest manifest) {
+        if (manifest == null) return null;
+        File file = readyFile(context, manifest);
+        return file.isFile() && file.length() == manifest.size ? file : null;
+    }
+
+    static void prune(Context context, Manifest keep) {
+        File ready = keep == null ? null : readyFile(context, keep);
+        File[] files = directory(context).listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isFile() && !file.equals(ready) && !file.delete()) {
+                Log.w(TAG, "Cannot remove obsolete update package " + file.getName());
+            }
+        }
+    }
+
+    static boolean verifyPrepared(Context context, File apk, Manifest manifest)
+            throws IOException, UpdateException {
+        verifyPart(apk, manifest);
+        return verifyApk(context, apk, manifest);
+    }
+
+    static void download(Context context, Manifest manifest, ProgressListener listener,
                          DownloadControl task) throws IOException, UpdateException, CancelledException {
         task.checkCancelled();
+        File directory = directory(context);
         if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("无法创建下载目录");
         }
-        File part = File.createTempFile("market-board-" + manifest.versionCode + "-", ".apk.part", directory);
-        String filename = part.getName();
-        File target = new File(directory, filename.substring(0, filename.length() - ".part".length()));
+        File target = readyFile(context, manifest);
+        if (target.exists() && target.length() != manifest.size && !target.delete()) {
+            throw new IOException("无法清理不完整的安装包");
+        }
+        if (directory.getUsableSpace() < manifest.size) {
+            throw new UpdateException("电视剩余空间不足，无法下载更新");
+        }
+        File part = File.createTempFile("download-", ".pending.apk", directory);
         IOException lastError = null;
         UpdateException lastVerify = null;
         int index = 0;
@@ -208,10 +275,12 @@ final class UpdateManager {
                 try {
                     downloadTo(url, part, manifest.size, listener, task, index > 0);
                     task.checkCancelled();
-                    verifyPart(part, manifest);
+                    if (!verifyPrepared(context, part, manifest)) {
+                        throw new UpdateException("安装包的版本、包名或签名不匹配");
+                    }
                     task.checkCancelled();
                     if (!part.renameTo(target)) throw new IOException("无法保存安装包");
-                    return target;
+                    return;
                 } catch (UpdateException error) {
                     task.checkCancelled();
                     lastVerify = error;
