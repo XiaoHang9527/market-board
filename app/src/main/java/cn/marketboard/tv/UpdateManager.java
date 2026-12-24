@@ -146,15 +146,17 @@ final class UpdateManager {
             // GitHub Release 的下载地址经过 CDN，同一地址内容变化时可能拿到旧缓存；加时间戳强制取最新清单。
             String url = base + (base.contains("?") ? "&" : "?")
                     + "t=" + System.currentTimeMillis();
-            boolean mirror = index > 0;
+            boolean mirror = base.startsWith(GITEE) || (index > 0 && !base.startsWith(GITHUB));
             try {
-                return parse(readText(url, mirror));
-            } catch (UpdateException error) {
-                // 主地址返回格式不对说明清单本身有问题，直接报错；镜像返回错误页时换下一个。
-                if (!mirror) {
-                    throw error;
+                Manifest result = parse(readText(url, mirror));
+                if (base.startsWith(GITEE) && !result.apkUrl.equals(GITHUB + "releases/download/v"
+                        + result.versionName + "/market-board-tv.apk")) {
+                    throw new UpdateException("更新清单地址不匹配");
                 }
-                Log.w(TAG, "Manifest mirror " + index + " is not valid JSON", error);
+                return result;
+            } catch (UpdateException error) {
+                if (index == 0 && !base.startsWith(GITEE) && !base.startsWith(GITHUB)) throw error;
+                Log.w(TAG, "Invalid update manifest on source " + index, error);
             } catch (IOException error) {
                 lastError = error;
                 Log.w(TAG, "Manifest " + (mirror ? "mirror " : "direct ") + index + " failed", error);
@@ -167,14 +169,22 @@ final class UpdateManager {
         throw new UpdateException("版本清单无法读取");
     }
 
-    /** 主地址在前、镜像在后；只对 github.com 的地址加镜像前缀。 */
-    private static List<String> candidates(String url) {
+    private static final String GITHUB = "https://github.com/XiaoHang9527/market-board/";
+    private static final String GITEE = "https://gitee.com/xiaohang_hw/market-board/";
+
+    // Keep the original GitHub URLs in update.json for installed clients.
+    static List<String> candidates(String url) {
         List<String> urls = new ArrayList<>();
+        String githubManifest = GITHUB + "releases/latest/download/update.json";
+        if (url.equals(GITEE + "raw/main/update.json")) url = githubManifest;
+        if (url.equals(githubManifest)) {
+            urls.add(GITEE + "raw/main/update.json");
+        } else if (url.startsWith(GITHUB + "releases/download/")) {
+            urls.add(GITEE + url.substring(GITHUB.length()));
+        }
         urls.add(url);
         if (url.startsWith("https://github.com/")) {
-            for (String mirror : MIRRORS) {
-                urls.add(mirror + url);
-            }
+            for (String mirror : MIRRORS) urls.add(mirror + url);
         }
         return urls;
     }
@@ -236,10 +246,11 @@ final class UpdateManager {
 
     static void prune(Context context, Manifest keep) {
         File ready = keep == null ? null : readyFile(context, keep);
+        File partial = ready == null ? null : new File(ready.getPath() + ".pending.apk");
         File[] files = directory(context).listFiles();
         if (files == null) return;
         for (File file : files) {
-            if (file.isFile() && !file.equals(ready) && !file.delete()) {
+            if (file.isFile() && !file.equals(ready) && !file.equals(partial) && !file.delete()) {
                 Log.w(TAG, "Cannot remove obsolete update package " + file.getName());
             }
         }
@@ -262,10 +273,11 @@ final class UpdateManager {
         if (target.exists() && target.length() != manifest.size && !target.delete()) {
             throw new IOException("无法清理不完整的安装包");
         }
-        if (directory.getUsableSpace() < manifest.size) {
+        File part = new File(target.getPath() + ".pending.apk");
+        if (part.length() >= manifest.size && !part.delete()) throw new IOException("无法清理旧下载");
+        if (directory.getUsableSpace() < manifest.size - part.length()) {
             throw new UpdateException("电视剩余空间不足，无法下载更新");
         }
-        File part = File.createTempFile("download-", ".pending.apk", directory);
         IOException lastError = null;
         UpdateException lastVerify = null;
         int index = 0;
@@ -273,7 +285,7 @@ final class UpdateManager {
             for (String url : candidates(manifest.apkUrl)) {
                 task.checkCancelled();
                 try {
-                    downloadTo(url, part, manifest.size, listener, task, index > 0);
+                    downloadTo(url, part, manifest.size, listener, task, !url.equals(manifest.apkUrl));
                     task.checkCancelled();
                     if (!verifyPrepared(context, part, manifest)) {
                         throw new UpdateException("安装包的版本、包名或签名不匹配");
@@ -283,6 +295,7 @@ final class UpdateManager {
                     return;
                 } catch (UpdateException error) {
                     task.checkCancelled();
+                    if (part.exists() && !part.delete()) throw new IOException("无法清理错误下载", error);
                     lastVerify = error;
                     Log.w(TAG, "Download verify failed on source " + index, error);
                 } catch (IOException error) {
@@ -295,7 +308,8 @@ final class UpdateManager {
             if (lastVerify != null) throw lastVerify;
             throw lastError != null ? lastError : new IOException("下载失败");
         } finally {
-            part.delete();
+            // Only retain sizeable incomplete downloads. The name includes version and SHA-256.
+            if (part.length() < 65536 || part.length() >= manifest.size) part.delete();
         }
     }
 
@@ -306,12 +320,31 @@ final class UpdateManager {
         try {
             task.attach(connection);
             task.checkCancelled();
-            requireSuccess(connection);
+            long offset = part.length();
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            if (offset > 0) connection.setRequestProperty("Range", "bytes=" + offset + "-");
+            int response = connection.getResponseCode();
+            if (response == HttpURLConnection.HTTP_PARTIAL) {
+                String range = "bytes " + offset + "-" + (expectedSize - 1) + "/" + expectedSize;
+                if (!range.equals(connection.getHeaderField("Content-Range"))) {
+                    throw new UpdateException("断点下载位置不匹配");
+                }
+            } else if (response == HttpURLConnection.HTTP_OK) {
+                offset = 0;
+            } else if (response == 416) {
+                throw new UpdateException("下载断点已失效");
+            } else {
+                throw new IOException("HTTP " + response);
+            }
+            String type = connection.getContentType();
+            if (type != null && type.toLowerCase(Locale.ROOT).startsWith("text/html")) {
+                throw new IOException("更新源没有返回安装包");
+            }
             task.checkCancelled();
             try (InputStream input = connection.getInputStream();
-                 FileOutputStream output = new FileOutputStream(part)) {
+                 FileOutputStream output = new FileOutputStream(part, offset > 0)) {
                 byte[] buffer = new byte[16 * 1024];
-                long done = 0;
+                long done = offset;
                 int displayedPercent = -1;
                 int read;
                 while ((read = input.read(buffer)) != -1) {
@@ -326,6 +359,7 @@ final class UpdateManager {
                     }
                 }
                 task.checkCancelled();
+                if (done != expectedSize) throw new IOException("更新包接收不完整");
                 output.getFD().sync();
             }
         } finally {

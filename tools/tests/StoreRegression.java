@@ -89,6 +89,8 @@ public final class StoreRegression {
                 .put("confirmedDate", "2025-12-31").put("updatedAt", "11:23");
         MenuStore.Menu imported = store.restore(published.revision, historical.toString());
         require("2025-12-31".equals(imported.confirmedDate) && "11:23".equals(imported.updatedAt), "backup date");
+        require(store.save(imported.revision, imported.items, imported.recipes, true) == imported,
+                "unchanged save retains undo and revision");
         MenuStore.Menu undone = store.undoImport(imported.revision);
         require(undone.confirmedDate.equals(published.confirmedDate), "undo import");
         imported = store.restore(undone.revision, historical.put("confirmedDate", "").toString());
@@ -106,6 +108,19 @@ public final class StoreRegression {
         }
         published = store.save(edited.revision, edited.items, edited.recipes, true);
         require("9".equals(MenuStore.lastPublished(published).items.get(0).price), "published edited price");
+        JSONObject damaged = new JSONObject(store.backupJson());
+        damaged.getJSONArray("items").getJSONObject(1).put("price", "invalid");
+        write(file, damaged.toString());
+        for (int restart = 0; restart < 2; restart++) {
+            store = new MenuStore(root);
+            MenuStore.Menu recoveredMenu = store.snapshot();
+            require(recoveredMenu.needsReview && recoveredMenu.previous != null
+                    && MenuStore.lastPublished(recoveredMenu) == null, "recovery must not display historic prices");
+        }
+        draft = store.snapshot();
+        published = store.save(draft.revision, draft.items, draft.recipes, true);
+        require(!published.needsReview && "9".equals(MenuStore.lastPublished(published).items.get(0).price),
+                "review and confirm recovered price");
         write(file, "{");
         MenuStore fallback = new MenuStore(root);
         require(!fallback.snapshot().isPublished() && fallback.recoveredFromCorruption()

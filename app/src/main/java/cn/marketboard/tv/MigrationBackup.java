@@ -126,6 +126,11 @@ final class MigrationBackup {
 
     static void importBackup(InputStream input, long length, MenuStore menus, VideoStore videos,
                              VideoStore.Active active) throws IOException, MenuStore.Conflict {
+        importBackup(input, length, menus, videos, active, null);
+    }
+
+    static void importBackup(InputStream input, long length, MenuStore menus, VideoStore videos,
+                             VideoStore.Active active, String expected) throws IOException, MenuStore.Conflict {
         if (length <= 0 || length > MAX_ARCHIVE_BYTES) throw invalid();
         if (!videos.beginMigration()) {
             throw new Invalid("电视正在接收文件。请等当前上传或恢复结束后再试。");
@@ -135,8 +140,15 @@ final class MigrationBackup {
         try {
             beginStaging(staging);
             prepared = true;
-            VideoStore.MigrationState before = videos.migrationState();
-            MenuStore.Menu oldMenu = menus.snapshot();
+            VideoStore.MigrationState before;
+            MenuStore.Menu oldMenu;
+            synchronized (videos) {
+                oldMenu = menus.snapshot();
+                if (expected != null && !videos.restoreVersion(oldMenu.revision).equals(expected)) {
+                    throw new MenuStore.Conflict();
+                }
+                before = videos.migrationState();
+            }
             restoreArchive(input, length, menus, videos, before, oldMenu, stageCheck(active, videos), staging);
         } finally {
             if (prepared) endStaging(staging);

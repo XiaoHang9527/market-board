@@ -143,6 +143,9 @@ final class PhoneEditor extends NanoHTTPD {
         if (request.getMethod() == Method.GET && request.getUri().equals(path + "/migration.zip")) {
             return downloadMigration();
         }
+        if (request.getMethod() == Method.GET && request.getUri().equals(path + "/migration/restore")) {
+            return migrationResult(Response.Status.OK, videos.restoreVersion(store.snapshot().revision));
+        }
         if (request.getMethod() == Method.POST && request.getUri().equals(path + "/migration/restore")) {
             return restoreMigration(request);
         }
@@ -202,9 +205,12 @@ final class PhoneEditor extends NanoHTTPD {
         }
         uploadsInFlight.incrementAndGet();
         try {
-            MigrationBackup.importBackup(request.getInputStream(), Long.parseLong(length), store, videos, () -> !closed);
+            String version = request.getHeaders().get("x-market-restore-version");
+            if (version == null) throw new MenuStore.Conflict();
+            MigrationBackup.importBackup(request.getInputStream(), Long.parseLong(length), store, videos,
+                    () -> !closed, version);
         } catch (MenuStore.Conflict error) {
-            return migrationResult(Response.Status.CONFLICT, "恢复期间菜价或菜谱已更新，请重新恢复。");
+            return migrationResult(Response.Status.CONFLICT, "菜价、菜谱或播放内容已变更，请刷新页面核对后再恢复。");
         } catch (MigrationBackup.Invalid | VideoStore.Rejected error) {
             return migrationResult(Response.Status.BAD_REQUEST, error.getMessage());
         } catch (IOException error) {
@@ -295,8 +301,14 @@ final class PhoneEditor extends NanoHTTPD {
                 || !request.getParameters().isEmpty() || !VideoStore.validUploadId(id)) {
             return uploadResponse(Response.Status.BAD_REQUEST, "请从电视的扫码页面重新选择文件。");
         }
-        return uploadStateResponse(request.getMethod() == Method.DELETE
-                ? videos.cancelUpload(id) : videos.uploadState(id));
+        synchronized (videos) {
+            VideoStore.UploadState state = request.getMethod() == Method.DELETE
+                    ? videos.cancelUpload(id) : videos.uploadState(id);
+            if (state != VideoStore.UploadState.FAILED) return uploadStateResponse(state);
+            Response response = uploadResponse(Response.Status.BAD_REQUEST, videos.uploadFailure(id));
+            response.addHeader("X-Market-Upload-State", state.name());
+            return response;
+        }
     }
 
     private static Response uploadStateResponse(VideoStore.UploadState state) {
@@ -626,7 +638,9 @@ final class PhoneEditor extends NanoHTTPD {
         StringBuilder html = new StringBuilder("<h1>今日菜价</h1>");
         if (firstSave) {
             html.append("<p class=\"board-state pending\">核对价格后，点「保存到电视」上屏。</p>");
-            if (menu.updatedAt.isEmpty() && !store.recoveredFromCorruption()) {
+            if (menu.needsReview) {
+                html.append("<p class=\"notice\">异常恢复的菜价可能有缺项，请逐项核对。</p>");
+            } else if (menu.updatedAt.isEmpty() && !store.recoveredFromCorruption()) {
                 html.append("<p class=\"notice\">当前为示例菜价，请填入实际价格。</p>");
             }
         } else if (!menu.isPublished()) {
@@ -828,7 +842,7 @@ final class PhoneEditor extends NanoHTTPD {
             html.append("<p>上传图片或视频后，可在这里选择轮播内容。</p></section>");
             return;
         }
-        html.append("<p>图片和视频可一起勾选，保存后按上传顺序轮播。</p>")
+        html.append("<p>新文件仅入库。请勾选并保存轮播列表，再选择播放。</p>")
                 .append("<form id=\"video-playlist\" method=\"post\" action=\"").append(url)
                 .append("\"><input type=\"hidden\" name=\"mode\" value=\"playlist\">")
                 .append("<input type=\"hidden\" name=\"revision\" value=\"").append(state.revision)
@@ -927,7 +941,8 @@ final class PhoneEditor extends NanoHTTPD {
         html.append("<h2>完整备份（ZIP）</h2><p>换电视时一起带走菜价、菜谱、图片、视频和轮播设置。"
                         + "恢复会替换当前内容，请先下载当前电视的备份。</p><p><a href=\"")
                 .append(path).append("/migration.zip\" download=\"market-board-backup.zip\">下载完整备份</a></p>")
-                .append("<section id=\"migration-restore\" hidden data-limit=\"")
+                .append("<section id=\"migration-restore\" hidden data-version=\"")
+                .append(videos.restoreVersion(menu.revision)).append("\" data-limit=\"")
                 .append(MigrationBackup.MAX_ARCHIVE_BYTES).append("\" data-url=\"").append(path)
                 .append("/migration/restore\"><label for=\"migration-file\">选择完整备份 ZIP</label>"
                         + "<input id=\"migration-file\" type=\"file\" accept=\".zip,application/zip\">"

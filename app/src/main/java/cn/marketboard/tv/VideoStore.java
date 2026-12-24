@@ -66,7 +66,7 @@ final class VideoStore {
         UploadBusy() { super("电视正在接收另一个文件，请稍后继续上传。"); }
     }
 
-    enum UploadState { SENDING, PROCESSING, CANCELLING, CANCELLED, SAVED, MISSING }
+    enum UploadState { SENDING, PROCESSING, CANCELLING, CANCELLED, SAVED, FAILED, MISSING }
 
     static final class UploadCancelled extends IOException {
         UploadCancelled() { super("已取消上传，未保存这个文件。"); }
@@ -193,6 +193,7 @@ final class VideoStore {
     private final AtomicFile library;
     private final SharedPreferences preferences;
     private final AtomicBoolean uploading = new AtomicBoolean();
+    private final Map<String, String> uploadFailures = new LinkedHashMap<>();
     private final Set<String> cancelledUploads = new LinkedHashSet<>();
     private UploadJob uploadJob;
     private final Map<String, String> playbackErrors = new LinkedHashMap<>();
@@ -230,6 +231,7 @@ final class VideoStore {
         fill = preferences.getBoolean(VIDEO_FILL, false);
         fullscreen = preferences.getBoolean(BOARD_FULLSCREEN, false);
         clips = Collections.unmodifiableList(readLibrary());
+        exitEmptyPlaylist();
         if (recovered) {
             try {
                 saveLibrary(new ArrayList<>(clips));
@@ -366,6 +368,11 @@ final class VideoStore {
         }
     }
 
+    synchronized String restoreVersion(long menuRevision) {
+        return menuRevision + "-" + revision + "-" + videoMode + "-" + muted
+                + "-" + volume + "-" + fill + "-" + fullscreen;
+    }
+
     synchronized MigrationState migrationState() throws IOException {
         try {
             JSONObject settings = new JSONObject().put("enabled", videoMode).put("muted", muted)
@@ -403,7 +410,7 @@ final class VideoStore {
     }
 
     static long validateMigrationMedia(File file, long size, boolean image, Active active) throws IOException {
-        if (!image) return inspectVideo(file, size, false, active);
+        if (!image) return inspectVideo(file, false, active);
         UploadedImage.load(file, UploadedImage.bounds(file)).recycle();
         return 0;
     }
@@ -470,8 +477,8 @@ final class VideoStore {
                 }
                 // Do not change the running board until both stores have been written.
                 menus.finishMigrationMenu(imported);
-                applyLibrary(next);
                 videoMode = settings.getBoolean("enabled");
+                applyLibrary(next);
                 muted = settings.getBoolean("muted");
                 volume = settings.getInt("volume");
                 fill = settings.getBoolean("fill");
@@ -492,17 +499,23 @@ final class VideoStore {
         return null;
     }
 
+    synchronized String uploadFailure(String id) {
+        return uploadFailures.get(id);
+    }
+
     synchronized UploadState uploadState(String id) {
         if (uploadJob != null && id.equals(uploadJob.id)) {
             if (uploadJob.cancelled) return UploadState.CANCELLING;
             return uploadJob.processing ? UploadState.PROCESSING : UploadState.SENDING;
         }
         if (hasUpload(id)) return UploadState.SAVED;
-        return cancelledUploads.contains(id) ? UploadState.CANCELLED : UploadState.MISSING;
+        if (cancelledUploads.contains(id)) return UploadState.CANCELLED;
+        return uploadFailures.containsKey(id) ? UploadState.FAILED : UploadState.MISSING;
     }
 
     synchronized UploadState cancelUpload(String id) {
         if (hasUpload(id)) return UploadState.SAVED;
+        uploadFailures.remove(id);
         // Remember recent cancellations so a POST arriving after its cancellation cannot start.
         cancelledUploads.add(id);
         if (cancelledUploads.size() > MAX_VIDEOS * 2) {
@@ -516,11 +529,17 @@ final class VideoStore {
     }
 
     boolean receive(InputStream input, long length, String filename, String uploadId, Active connection) throws IOException {
-        return receive(input, length, filename, uploadId, connection, false);
+        return receive(input, length, filename, uploadId, connection, false, false);
     }
 
     boolean receiveLocal(InputStream input, long length, String filename, String id, Active active) throws IOException {
-        return receive(input, length, filename, id, active, true);
+        return receive(input, length, filename, id, active, true, false);
+    }
+
+    void makeSmoothCopy(Clip clip, Active active) throws IOException {
+        try (FileInputStream input = new FileInputStream(clip.file)) {
+            receive(input, clip.size, "流畅版 · " + clip.title, null, active, true, true);
+        }
     }
 
     synchronized boolean hasLocalImport(String id) {
@@ -529,7 +548,7 @@ final class VideoStore {
     }
 
     private boolean receive(InputStream input, long length, String filename, String uploadId, Active connection,
-                            boolean local) throws IOException {
+                            boolean local, boolean smooth) throws IOException {
         boolean unknownLength = local && length < 0;
         boolean imageName = UploadedImage.isImageName(filename);
         if (imageName && length > UploadedImage.MAX_BYTES) throw imageTooLarge();
@@ -543,6 +562,7 @@ final class VideoStore {
         synchronized (this) {
             if (cancelledUploads.contains(uploadId)) throw new UploadCancelled();
             if (!uploading.compareAndSet(false, true)) throw new UploadBusy();
+            uploadFailures.remove(uploadId);
             uploadJob = job;
         }
         try {
@@ -601,19 +621,26 @@ final class VideoStore {
                 }
                 stored = staging;
                 durationUs = 0;
+            } else if (!smooth && length <= snapshot().libraryAvailableBytes
+                    && canKeepOriginal(staging, filename, job)) {
+                durationUs = inspectVideo(staging, true, job);
+                stored = staging;
+                Log.i(TAG, "Accepted compatible AVC MP4 without transcoding");
             } else {
+                if (!job.isActive()) throw new UploadCancelled();
                 if (diskAvailableBytes() < MIN_VIDEO_WORK_BYTES) throw insufficientVideoSpace();
-                inspectVideo(staging, length, false, job);
+                inspectVideo(staging, false, job);
                 ConversionStorage storage = new ConversionStorage(job);
                 try {
-                    durationUs = LegacyVideoTranscoder.convert(staging, converted, convertedAudio, storage,
-                            result -> inspectVideo(result, result.length(), true, storage));
+                    durationUs = LegacyVideoTranscoder.convert(staging, converted, convertedAudio, storage, smooth,
+                            result -> inspectVideo(result, true, storage));
                 } catch (IOException | RuntimeException error) {
                     if (job.cancelled) throw new UploadCancelled();
                     if (storage.libraryFull) throw librarySpaceExceeded();
                     if (storage.insufficient || diskAvailableBytes() == 0) throw insufficientVideoSpace();
+                    if (error instanceof Rejected) throw (Rejected) error;
                     Log.w(TAG, "Video conversion failed", error);
-                    throw new Rejected("电视无法完成这条视频的转换，可能是编码、分辨率或帧率超出电视能力。"
+                    throw new Rejected("视频已收全，画面转换或成片校验失败。"
                             + COMPATIBLE_EXPORT);
                 }
                 try (FileOutputStream output = new FileOutputStream(converted, true)) {
@@ -642,9 +669,8 @@ final class VideoStore {
                     Log.w(TAG, "Could not sync video directory", error);
                 }
                 List<Clip> next = new ArrayList<>(clips);
-                boolean select = true;
-                for (Clip clip : clips) select &= clip.selected;
-                next.add(new Clip(id, title, destination, select, storedLength, durationUs, length, image));
+                // Importing a file must not change what customers see.
+                next.add(new Clip(id, title, destination, false, storedLength, durationUs, length, image));
                 try {
                     saveLibrary(next);
                 } catch (IOException error) {
@@ -655,6 +681,15 @@ final class VideoStore {
             return true;
         } catch (IOException error) {
             if (job.cancelled) throw new UploadCancelled();
+            if (!local && uploadId != null && job.processing) {
+                synchronized (this) {
+                    String message = error instanceof Rejected ? error.getMessage() : "文件已收全，电视处理失败，请检查存储。";
+                    uploadFailures.put(uploadId, message);
+                    if (uploadFailures.size() > MAX_VIDEOS * 2) {
+                        uploadFailures.remove(uploadFailures.keySet().iterator().next());
+                    }
+                }
+            }
             throw error;
         } finally {
             staging.delete();
@@ -856,8 +891,18 @@ final class VideoStore {
         applyLibrary(next);
     }
 
+    private void exitEmptyPlaylist() {
+        if (!videoMode) return;
+        for (Clip clip : clips) if (clip.selected) return;
+        videoMode = false;
+        if (!preferences.edit().putBoolean(VIDEO_MODE, false).commit()) {
+            Log.w(TAG, "Cannot persist empty playlist mode");
+        }
+    }
+
     private void applyLibrary(List<Clip> next) {
         clips = Collections.unmodifiableList(next);
+        exitEmptyPlaylist();
         revision++;
         generation++;
         Set<String> retained = new HashSet<>();
@@ -865,10 +910,74 @@ final class VideoStore {
         playbackErrors.keySet().retainAll(retained);
     }
 
-    private static long inspectVideo(File file, long length, boolean converted, Active active) throws IOException {
+    // Skip encoding only for conventional MP4s with one AVC track and optional AAC.
+    private static boolean canKeepOriginal(File file, String name, Active active) {
+        if (name == null || !name.toLowerCase(java.util.Locale.ROOT).endsWith(".mp4")) return false;
         MediaExtractor extractor = new MediaExtractor();
-        try (FileInputStream stream = new FileInputStream(file)) {
-            extractor.setDataSource(stream.getFD(), 0, length);
+        try (java.io.DataInputStream input = new java.io.DataInputStream(new FileInputStream(file))) {
+            input.readInt();
+            if (input.readInt() != 0x66747970) return false; // ftyp
+            extractor.setDataSource(file.getPath());
+            int video = -1;
+            int audio = -1;
+            MediaCodecList codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat format = extractor.getTrackFormat(i);
+                String mime = format.getString(MediaFormat.KEY_MIME);
+                if ("video/avc".equals(mime) && video < 0) {
+                    if (!fitsPlayback(format, file.length())) return false;
+                    video = i;
+                } else if (VideoAudioTranscoder.AAC.equals(mime) && audio < 0) {
+                    if (format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > 2) return false;
+                    audio = i;
+                } else return false;
+                checkDecoder(codecs, format, mime);
+            }
+            if (video < 0) return false;
+            extractor.selectTrack(video);
+            if (audio >= 0) extractor.selectTrack(audio);
+            long last = -1;
+            int frames = 0;
+            do {
+                if (!active.isActive() || (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0) return false;
+                if (extractor.getSampleTrackIndex() == video) {
+                    long time = extractor.getSampleTime();
+                    if (time < 0 || (last >= 0 && time - last < 32_000)) return false;
+                    if (frames == 0 && (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) == 0) return false;
+                    last = time;
+                    frames++;
+                }
+            } while (extractor.advance());
+            return frames > 1 && last >= extractor.getTrackFormat(video).getLong(MediaFormat.KEY_DURATION) - 500_000L;
+        } catch (IOException | RuntimeException incompatible) {
+            return false;
+        } finally {
+            extractor.release();
+        }
+    }
+
+    private static boolean fitsPlayback(MediaFormat format, long bytes) {
+        int width = format.getInteger(MediaFormat.KEY_WIDTH);
+        int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+        int rate = LegacyVideoTranscoder.readFrameRate(format);
+        if (width < 1 || height < 1 || rate <= 0 || rate > 30
+                || !LegacyVideoTranscoder.isFullHdBounded(width, height)) return false;
+        if (format.containsKey("rotation-degrees") && format.getInteger("rotation-degrees") != 0) return false;
+        boolean legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
+        if (legacy && (Math.max(width, height) > 1280 || Math.min(width, height) > 720)) return false;
+        long duration = format.getLong(MediaFormat.KEY_DURATION);
+        return duration > 0 && bytes * 8_000_000.0 / duration <= (legacy ? 4_000_000 : 8_000_000);
+    }
+
+    private static long inspectVideo(File file, boolean converted, Active active) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            if (!LegacyVideoTranscoder.openContainer(extractor, file)) {
+                if (converted) throw new IOException("Converted container is unreadable");
+                try (Mp4TrackSource fallback = new Mp4TrackSource(file, Mp4TrackSource.VIDEO, active)) {
+                    return fallback.durationUs();
+                }
+            }
             MediaCodecList decoders = converted ? new MediaCodecList(MediaCodecList.REGULAR_CODECS) : null;
             int videoTrack = -1;
             long durationUs = 0;

@@ -258,6 +258,8 @@
             if (state === "SAVED" || (!state && xhr.status === 200 && xhr.responseText === "文件已保存到电视。")) {
                 if (mode === "cancel") finishCancellation(entry, true);
                 else finishEntry(entry, "");
+            } else if (state === "FAILED") {
+                finishEntry(entry, xhr.responseText || "电视处理失败，请重新选择文件。");
             } else if (state === "CANCELLED" && mode !== "resume") {
                 finishCancellation(entry, false);
             } else if (state === "SENDING" || state === "PROCESSING" || state === "CANCELLING") {
@@ -268,6 +270,10 @@
                 scheduleCheck(entry, mode);
             } else if (mode === "resume" && (xhr.status === 404 || state === "CANCELLED")) {
                 if (state === "CANCELLED") entry.id = newUploadId();
+                if (state !== "CANCELLED" && !window.confirm("电视没有保存这份文件，可能未收全或处理记录已过期。重新发送？")) {
+                    settle(false, "已暂停，可稍后重试。", false);
+                    return;
+                }
                 postFile(entry, true);
             } else {
                 disconnected();
@@ -283,7 +289,7 @@
         progress.value = 0;
         progress.hidden = false;
         cancel.hidden = false;
-        showStatus(label() + (resend ? "，电视没有收全，正在从头重传…" : "，正在上传原片…"));
+        showStatus(label() + (resend ? "，正在重新发送…" : "，正在上传原片…"));
         xhr.upload.onprogress = event => {
             if (request === xhr && event.lengthComputable && event.total > 0) {
                 progress.value = Math.floor(event.loaded * 100 / event.total);

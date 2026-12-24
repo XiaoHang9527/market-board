@@ -49,14 +49,15 @@ final class LegacyVideoTranscoder {
     }
 
     static long convert(File source, File output, File audioOutput, VideoStore.Active active,
-                        OutputCheck checkOutput) throws IOException {
+                        boolean smooth, OutputCheck checkOutput) throws IOException {
         File audioFile = source;
         long audioStartUs = 0;
         MediaFormat sourceVideo;
+        String stage = "读取视频轨道";
         MediaExtractor audio = new MediaExtractor();
         try {
-            audio.setDataSource(source.getPath());
-            int video = findTrack(audio, "video/");
+            boolean opened = openContainer(audio, source);
+            int video = opened ? findTrack(audio, "video/") : -1;
             if (video >= 0) {
                 sourceVideo = audio.getTrackFormat(video);
             } else {
@@ -64,7 +65,8 @@ final class LegacyVideoTranscoder {
                     sourceVideo = fallback.format();
                 }
             }
-            int track = findTrack(audio, "audio/");
+            stage = "读取或转换音轨";
+            int track = opened ? findTrack(audio, "audio/") : -1;
             if (track >= 0) {
                 MediaFormat format = audio.getTrackFormat(track);
                 if (!VideoAudioTranscoder.AAC.equals(format.getString(MediaFormat.KEY_MIME))) {
@@ -82,6 +84,9 @@ final class LegacyVideoTranscoder {
                     }
                 }
             }
+        } catch (IOException | RuntimeException error) {
+            Log.w(TAG, "Failed at " + stage, error);
+            throw new VideoStore.Rejected(stage + "失败。请尝试普通 MP4（H.264、AAC）。");
         } finally {
             audio.release();
         }
@@ -93,7 +98,14 @@ final class LegacyVideoTranscoder {
         // Old TVs can accept the same resolution with the previous, more conservative frame timing.
         boolean[] compatibilityAttempts = Build.VERSION.SDK_INT < Build.VERSION_CODES.N
                 ? new boolean[]{false, true} : new boolean[]{false};
-        for (Size size : outputSizes(width, height)) {
+        Set<Size> sizes = outputSizes(width, height);
+        if (smooth) {
+            sizes.clear();
+            boolean small = Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
+            sizes.add(fit(width, height, small ? 960 : 1280, small ? 540 : 720, MACROBLOCK_ALIGNMENT));
+            sizes.add(fit(width, height, 720, 720, MACROBLOCK_ALIGNMENT));
+        }
+        for (Size size : sizes) {
             for (boolean software : softwareAttempts) {
                 for (boolean compatible : compatibilityAttempts) {
                     checkActive(active);
@@ -169,10 +181,13 @@ final class LegacyVideoTranscoder {
         FrameRenderer renderer = null;
         Mp4TrackSource fallback = null;
         try {
-            extractor.setDataSource(source.getPath());
-            int video = findTrack(extractor, "video/");
-            audioExtractor.setDataSource(audioFile.getPath());
-            int audio = findTrack(audioExtractor, "audio/");
+            int video = openContainer(extractor, source) ? findTrack(extractor, "video/") : -1;
+            int audio = -1;
+            if (openContainer(audioExtractor, audioFile)) {
+                audio = findTrack(audioExtractor, "audio/");
+            } else if (video >= 0 || !audioFile.equals(source)) {
+                throw new IOException("Cannot reopen audio track");
+            }
             if (video < 0) fallback = new Mp4TrackSource(source, Mp4TrackSource.VIDEO, active);
             MediaFormat input = fallback == null ? extractor.getTrackFormat(video) : fallback.format();
             String mime = input.getString(MediaFormat.KEY_MIME);
@@ -388,6 +403,16 @@ final class LegacyVideoTranscoder {
                     (source.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             muxer.writeSampleData(outputTrack, buffer, info);
             source.advance();
+        }
+    }
+
+    static boolean openContainer(MediaExtractor extractor, File source) {
+        try {
+            extractor.setDataSource(source.getPath());
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            Log.w(TAG, "System extractor could not open container, trying MP4 reader", failure);
+            return false;
         }
     }
 

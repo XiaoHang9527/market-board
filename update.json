@@ -1,0 +1,10 @@
+{
+  "versionCode": 76,
+  "versionName": "0.17.49",
+  "apkUrl": "https://github.com/XiaoHang9527/market-board/releases/download/v0.17.49/market-board-tv.apk",
+  "size": 10316567,
+  "sha256": "5ecc22043476bdc9413a27d9dccc2831fb94c3277aa9ead498812d7955e4c159",
+  "minSdk": 21,
+  "notes": "菜价异常恢复后须核价，完整备份恢复增加冲突检查。新素材仅入库，勾选保存后加入轮播。新增播放诊断、流畅版、兼容 MP4 直存、MOV 读取回退和全屏在售主推优先。更新首选 Gitee，失败自动切换 GitHub，支持断点续传。",
+  "publishedAt": "2026-12-24"
+}

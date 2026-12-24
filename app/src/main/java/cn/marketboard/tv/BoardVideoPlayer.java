@@ -58,6 +58,34 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
     private boolean firstFrame;
     private boolean errorPending;
     private boolean trackFrames;
+    private String decoder = "";
+    private String inputInfo = "";
+    private final java.util.ArrayDeque<long[]> samples = new java.util.ArrayDeque<>();
+    private int worstDrop;
+
+    private void samplePerformance(long now) {
+        if (legacyPlayer == null) return;
+        DecoderCounters counters = legacyPlayer.getVideoDecoderCounters();
+        if (counters == null) return;
+        counters.ensureUpdated();
+        samples.addLast(new long[]{now, counters.renderedOutputBufferCount, counters.droppedBufferCount});
+        while (samples.size() > 1 && now - samples.getFirst()[0] > 30_000) samples.removeFirst();
+        worstDrop = counters.maxConsecutiveDroppedBufferCount;
+    }
+
+    String diagnostics() {
+        String size = inputInfo.isEmpty() ? videoWidth + "×" + videoHeight : inputInfo;
+        String detail = size + " · " + (decoder.isEmpty() ? "系统播放器" : decoder);
+        if (samples.size() < 2) return detail;
+        long[] start = samples.getFirst();
+        long[] end = samples.getLast();
+        long dropped = end[2] - start[2];
+        long total = dropped + end[1] - start[1];
+        if (total <= 0 || dropped < 0) return detail;
+        return detail + String.format(java.util.Locale.ROOT,
+                "\n近 %d 秒掉帧 %.1f%% · 本次最长连续掉帧 %d",
+                (end[0] - start[0]) / 1000, dropped * 100.0 / total, worstDrop);
+    }
     private long lastFrameTimestamp;
     private long lastProgressAt;
     private long lastPosition = -1;
@@ -199,6 +227,8 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
                 public void onVideoDecoderInitialized(EventTime eventTime, String decoderName,
                                                       long initializedTimestampMs, long initializationDurationMs) {
                     if (legacyPlayer != current) return;
+                    decoder = decoderName;
+                    samples.clear();
                     Log.i("MarketBoardVideo", "Legacy video decoder: " + decoderName
                             + ", preferSoftwareAvc=" + BuildConfig.LEGACY_PREFER_SOFTWARE_AVC);
                 }
@@ -210,6 +240,7 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
                     String dimensions = format.width > 0 && format.height > 0
                             ? format.width + "x" + format.height : "unknown";
                     String frameRate = format.frameRate > 0 ? String.valueOf(format.frameRate) : "unknown";
+                    inputInfo = dimensions + (format.frameRate > 0 ? " · " + frameRate + " fps" : "");
                     Log.i("MarketBoardVideo", "Legacy video input: " + dimensions + ", fps=" + frameRate);
                 }
             });
@@ -305,6 +336,7 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
     private void checkPlaybackProgress() {
         if (!firstFrame || errorPending || (player == null && legacyPlayer == null)) return;
         long now = SystemClock.uptimeMillis();
+        samplePerformance(now);
         if (!trackFrames) {
             try {
                 long position = legacyPlayer != null ? legacyPlayer.getCurrentPosition() : player.getCurrentPosition();
@@ -347,6 +379,10 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
         firstFrame = false;
         errorPending = false;
         trackFrames = false;
+        decoder = "";
+        inputInfo = "";
+        samples.clear();
+        worstDrop = 0;
         lastFrameTimestamp = 0;
         lastPosition = -1;
         videoWidth = 0;

@@ -67,7 +67,10 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -111,7 +114,18 @@ public final class BoardActivity extends Activity {
     private static final int IDLE = Color.rgb(120, 146, 130);
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final LruCache<String, Bitmap> recipeImages = new LruCache<>(6);
+    private final LruCache<String, Bitmap> recipeImages = new LruCache<String, Bitmap>(
+            (int) Math.min(Runtime.getRuntime().maxMemory() / 8, 12 * 1024 * 1024)) {
+        @Override protected int sizeOf(String key, Bitmap photo) {
+            return photo.getAllocationByteCount();
+        }
+    };
+    private long recipeToken;
+    private DailyMenu.Entry displayedRecipe;
+    private final Map<String, Boolean> playlistDraft = new HashMap<>();
+    private final Map<String, Boolean> playlistBaseline = new HashMap<>();
+    private List<MenuStore.Item> tickerItems = Collections.emptyList();
+    private boolean availableFirst;
     private final Runnable advancePrices = this::advancePricePage;
     private final ExecutorService imageLoader = Executors.newSingleThreadExecutor();
     private final ExecutorService localMediaWorker = Executors.newSingleThreadExecutor();
@@ -169,6 +183,11 @@ public final class BoardActivity extends Activity {
     private boolean fullscreenLayout;
     private int tickerPage;
     private BoardVideoPlayer videoPlayer;
+    private final Map<String, String> recentPlayback = new java.util.LinkedHashMap<String, String>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > VideoStore.MAX_VIDEOS;
+        }
+    };
     private ImageView uploadedPhoto;
     private Future<?> imageLoad;
     private boolean imageReady;
@@ -245,6 +264,8 @@ public final class BoardActivity extends Activity {
             store = new MenuStore(getFilesDir());
             if (store.recoveredFromCorruption()) {
                 toast(store.recoveryMessage());
+            } else if (store.snapshot().needsReview) {
+                toast("菜价异常恢复后仍待核价，请在管理中核对发布。");
             }
         } catch (IOException error) {
             new AlertDialog.Builder(this).setTitle("菜价无法读取")
@@ -260,6 +281,7 @@ public final class BoardActivity extends Activity {
         pruneUpdateFiles(pendingUpdate);
         DisplayMetrics display = getResources().getDisplayMetrics();
         scale = Math.min(display.widthPixels / 1920f, display.heightPixels / 1080f);
+        availableFirst = getPreferences(MODE_PRIVATE).getBoolean("ticker_available_first", true);
         buildBoard();
     }
 
@@ -658,7 +680,7 @@ public final class BoardActivity extends Activity {
         dishMethod.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(fullscreen ? 34 : 27));
         dishMethod.setMaxLines(fullscreen ? 3 : 2);
         if (dailyMenu != null && !dailyMenu.isEmpty()) {
-            showRecipeIngredients(dailyMenu.at(recipeIndex));
+            if (displayedRecipe != null) showRecipeIngredients(displayedRecipe);
         }
 
         updateMediaBounds();
@@ -694,6 +716,10 @@ public final class BoardActivity extends Activity {
         displayedDay = day;
         showClock();
         displayedPrices = MenuStore.lastPublished(menu);
+        tickerItems = displayedPrices == null ? Collections.emptyList() : new ArrayList<>(displayedPrices.items);
+        if (availableFirst && !tickerItems.isEmpty()) {
+            Collections.sort(tickerItems, (left, right) -> Integer.compare(tickerOrder(left), tickerOrder(right)));
+        }
         pricePages = displayedPrices == null ? null : new PricePages(displayedPrices.items);
         if (pricePages != null && pricePage >= pricePages.count()) {
             pricePage = 0;
@@ -784,6 +810,11 @@ public final class BoardActivity extends Activity {
         }
     }
 
+    private static int tickerOrder(MenuStore.Item item) {
+        if (item.soldOut) return 2;
+        return item.featured ? 0 : 1;
+    }
+
     private int tickerPageCount() {
         int count = displayedPrices == null ? 0 : displayedPrices.items.size();
         return Math.max(1, (count + TICKER_ITEMS_PER_PAGE - 1) / TICKER_ITEMS_PER_PAGE);
@@ -802,7 +833,7 @@ public final class BoardActivity extends Activity {
                 + (time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]") ? " " + time : ""));
         fullscreenPriceTime.setVisibility(View.VISIBLE);
 
-        List<MenuStore.Item> items = displayedPrices.items;
+        List<MenuStore.Item> items = tickerItems;
         int pages = tickerPageCount();
         int first = tickerPage * items.size() / pages;
         int end = (tickerPage + 1) * items.size() / pages;
@@ -816,7 +847,9 @@ public final class BoardActivity extends Activity {
             LinearLayout cell = row();
             cell.setGravity(Gravity.CENTER_VERTICAL);
             cell.setPadding(px(12), 0, px(12), 0);
-            TextView name = text(item.name, 30, INK, false);
+            boolean featured = item.featured && !item.soldOut;
+            TextView name = text((featured ? "★ " : "") + item.name, 30,
+                    featured ? Color.rgb(175, 70, 9) : INK, featured);
             name.setSingleLine();
             name.setEllipsize(TextUtils.TruncateAt.END);
             cell.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -1136,6 +1169,9 @@ public final class BoardActivity extends Activity {
             uploadedPhoto.setContentDescription(null);
         }
         if (playingClip != null) {
+            if (videoPlayer.getVisibility() == View.VISIBLE) {
+                recentPlayback.put(playingClip, videoPlayer.diagnostics());
+            }
             playingClip = null;
             videoPlayer.stopPlayback();
         }
@@ -1159,6 +1195,8 @@ public final class BoardActivity extends Activity {
         dailyMenu = DailyMenu.of(store.snapshot().recipes, MenuStore.today());
         handler.removeCallbacks(advanceRecipe);
         if (dailyMenu.isEmpty()) {
+            recipeToken++;
+            displayedRecipe = null;
             recipeMode.setText("");
             roleChip.setText("");
             timeChip.setText("");
@@ -1192,19 +1230,39 @@ public final class BoardActivity extends Activity {
         }
         recipeIndex = index % dailyMenu.size();
         DailyMenu.Entry entry = dailyMenu.at(recipeIndex);
-        Bitmap photo = recipeImages.get(entry.recipe.imageFile);
-        if (photo == null) {
-            try (InputStream image = getAssets().open("recipes/" + entry.recipe.imageFile)) {
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inPreferredConfig = Bitmap.Config.RGB_565;
-                photo = BitmapFactory.decodeStream(image, null, options);
-                if (photo != null) {
-                    recipeImages.put(entry.recipe.imageFile, photo);
-                }
-            } catch (IOException error) {
-                android.util.Log.e("MarketBoard", "Cannot load recipe image", error);
+        long token = ++recipeToken;
+        String file = entry.recipe.imageFile;
+        Bitmap cached = recipeImages.get(file);
+        if (cached != null) displayDish(entry, cached);
+        String next = dailyMenu.at((recipeIndex + 1) % dailyMenu.size()).recipe.imageFile;
+        imageLoader.execute(() -> {
+            if (cached == null) {
+                Bitmap photo = loadRecipe(file);
+                handler.post(() -> {
+                    if (token == recipeToken && boardVisible && playingClip == null) displayDish(entry, photo);
+                });
             }
+            if (!next.equals(file) && !Thread.currentThread().isInterrupted()) loadRecipe(next);
+        });
+    }
+
+    private Bitmap loadRecipe(String file) {
+        Bitmap cached = recipeImages.get(file);
+        if (cached != null) return cached;
+        try (InputStream image = getAssets().open("recipes/" + file)) {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap photo = BitmapFactory.decodeStream(image, null, options);
+            if (photo != null) recipeImages.put(file, photo);
+            return photo;
+        } catch (IOException error) {
+            Log.w("MarketBoard", "Cannot load recipe image", error);
+            return null;
         }
+    }
+
+    private void displayDish(DailyMenu.Entry entry, Bitmap photo) {
+        displayedRecipe = entry;
         recipePhoto.setImageBitmap(photo);
         recipePhoto.setContentDescription(entry.recipe.name + "成品示意图");
         dishName.setText(entry.recipe.name);
@@ -1249,7 +1307,8 @@ public final class BoardActivity extends Activity {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
         if (!menu.isPublished()) {
-            labels.add(menu.previous == null ? "首次核价" : "核对原有草稿");
+            labels.add(menu.needsReview ? "异常恢复 · 核价后发布"
+                    : menu.previous == null ? "首次核价" : "核对原有草稿");
             actions.add(this::confirmStoredPrices);
         }
         labels.add("手机改价");
@@ -1263,6 +1322,8 @@ public final class BoardActivity extends Activity {
         labels.add("轮播列表");
         actions.add(() -> openVideoPlaylist(false));
         if (!videos.snapshot().clips.isEmpty()) {
+            labels.add("播放诊断与流畅版");
+            actions.add(this::showPlaybackReport);
             labels.add("视频声音");
             actions.add(this::openVideoAudioOptions);
             labels.add("轮播画面");
@@ -1275,6 +1336,14 @@ public final class BoardActivity extends Activity {
         actions.add(() -> {
             if (pendingUpdate == null) checkForUpdate(false);
             else showUpdateStatus();
+        });
+        labels.add("全屏菜价 · " + (availableFirst ? "在售主推优先" : "按录入顺序"));
+        actions.add(() -> {
+            availableFirst = !availableFirst;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("ticker_available_first", availableFirst).apply();
+            tickerPage = 0;
+            showPrices();
+            toast(availableFirst ? "在售主推优先，售罄排在最后" : "按录入顺序展示菜价");
         });
         labels.add("备份与恢复");
         actions.add(this::openBackupHelp);
@@ -1340,12 +1409,22 @@ public final class BoardActivity extends Activity {
         if (!state.playlist.isEmpty()) {
             dialog.setPositiveButton(state.playAction(), (ignored, which) -> switchVideoMode(true));
         } else if (state.clips.isEmpty()) {
-            dialog.setPositiveButton("扫描文件夹", (ignored, which) -> openLocalFolder(true));
+            dialog.setPositiveButton("扫描文件夹", (ignored, which) -> {
+                playlistDraft.clear();
+                playlistBaseline.clear();
+                openLocalFolder(true);
+            });
         }
         present(dialog.create());
     }
 
     private void openVideoPlaylist(boolean playAfterSave) {
+        playlistDraft.clear();
+        playlistBaseline.clear();
+        resumePlaylist(playAfterSave);
+    }
+
+    private void resumePlaylist(boolean playAfterSave) {
         VideoStore.State state = videos.snapshot();
         if (state.clips.isEmpty()) {
             present(new AlertDialog.Builder(this)
@@ -1357,16 +1436,35 @@ public final class BoardActivity extends Activity {
                     .create());
             return;
         }
+        boolean changedElsewhere = false;
+        for (VideoStore.Clip clip : state.clips) {
+            Boolean original = playlistBaseline.get(clip.id);
+            if (original != null && original != clip.selected) {
+                playlistDraft.remove(clip.id);
+                changedElsewhere = true;
+            }
+        }
+        playlistBaseline.clear();
+        if (changedElsewhere) toast("其他设备已修改轮播，已保留最新选择，请核对。");
         String[] titles = new String[state.clips.size()];
         boolean[] checked = new boolean[state.clips.size()];
         for (int index = 0; index < state.clips.size(); index++) {
             VideoStore.Clip clip = state.clips.get(index);
             titles[index] = (index + 1) + " · " + (clip.image ? "图片" : "视频") + " · " + clip.title;
-            checked[index] = clip.selected;
+            Boolean draft = playlistDraft.get(clip.id);
+            checked[index] = draft == null ? clip.selected : draft;
         }
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("选择轮播内容")
-                .setNeutralButton("扫描本地文件夹", (ignored, which) -> openLocalFolder(playAfterSave))
+                .setNeutralButton("扫描本地文件夹", (ignored, which) -> {
+                    playlistDraft.clear();
+                    for (int i = 0; i < checked.length; i++) {
+                        VideoStore.Clip clip = state.clips.get(i);
+                        playlistBaseline.put(clip.id, clip.selected);
+                        if (checked[i] != clip.selected) playlistDraft.put(clip.id, checked[i]);
+                    }
+                    openLocalFolder(playAfterSave);
+                })
                 .setMultiChoiceItems(titles, checked, (ignored, index, selected) -> checked[index] = selected)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (ignored, which) -> {
@@ -1421,7 +1519,7 @@ public final class BoardActivity extends Activity {
         Uri folder = data == null ? null : data.getData();
         if (resultCode != RESULT_OK || folder == null
                 || !ContentResolver.SCHEME_CONTENT.equals(folder.getScheme())) {
-            openVideoPlaylist(localPickerPlayAfterSave);
+            resumePlaylist(localPickerPlayAfterSave);
             return;
         }
         rememberLocalFolder(folder, data.getFlags());
@@ -1480,7 +1578,7 @@ public final class BoardActivity extends Activity {
                     File root = roots.get(index);
                     browseLegacyFolder(root, root, playAfterSave);
                 })
-                .setNegativeButton("返回", (dialog, which) -> openVideoPlaylist(playAfterSave))
+                .setNegativeButton("返回", (dialog, which) -> resumePlaylist(playAfterSave))
                 .create());
     }
 
@@ -1553,7 +1651,11 @@ public final class BoardActivity extends Activity {
             handler.post(() -> {
                 localMediaOperation = null;
                 dismissDialog(progress);
-                if (!boardVisible || isFinishing() || isDestroyed() || cancel.isCanceled()) return;
+                if (!boardVisible || isFinishing() || isDestroyed()) return;
+                if (cancel.isCanceled()) {
+                    if (!playlistDraft.isEmpty()) resumePlaylist(playAfterSave);
+                    return;
+                }
                 if (scanned && !entries.isEmpty()) {
                     showLocalMediaFiles(entries, playAfterSave);
                 } else {
@@ -1561,7 +1663,7 @@ public final class BoardActivity extends Activity {
                             .setTitle(scanned ? "没有可导入的新文件" : "无法读取文件夹")
                             .setMessage(scanned ? "可把新文件放进所选文件夹后再扫描。"
                                     : "请确认存储仍连接，或重新选择文件夹。")
-                            .setNegativeButton("返回轮播列表", (dialog, which) -> openVideoPlaylist(playAfterSave))
+                            .setNegativeButton("返回轮播列表", (dialog, which) -> resumePlaylist(playAfterSave))
                             .setPositiveButton("更换文件夹", (dialog, which) -> chooseLocalFolder(playAfterSave))
                             .create());
                 }
@@ -1604,7 +1706,8 @@ public final class BoardActivity extends Activity {
                     }
                     current.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(count > 0);
                 })
-                .setNegativeButton("返回", (window, which) -> openVideoPlaylist(playAfterSave))
+                .setOnCancelListener(window -> resumePlaylist(playAfterSave))
+                .setNegativeButton("返回", (window, which) -> resumePlaylist(playAfterSave))
                 .setNeutralButton("更换文件夹", (window, which) -> chooseLocalFolder(playAfterSave))
                 .setPositiveButton("导入", (window, which) -> {
                     List<LocalMediaFolder.Entry> selected = new ArrayList<>();
@@ -1660,16 +1763,74 @@ public final class BoardActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 refreshRightPanel();
                 if (!boardVisible) return;
-                String summary = "已导入 " + imported + " 个文件。";
+                String summary = "已导入 " + imported + " 个文件。勾选并保存后加入轮播。";
                 if (cancel.isCanceled()) {
                     toast("已取消。" + summary);
+                    if (!playlistDraft.isEmpty()) resumePlaylist(playAfterSave);
                     return;
                 }
                 StringBuilder message = new StringBuilder(summary);
                 for (String failure : failures) message.append("\n\n").append(failure);
                 present(new AlertDialog.Builder(this).setTitle("导入结果").setMessage(message.toString())
-                        .setPositiveButton("选择轮播内容", (dialog, which) -> openVideoPlaylist(playAfterSave))
-                        .setNegativeButton("返回", null).create());
+                        .setPositiveButton("选择轮播内容", (dialog, which) -> resumePlaylist(playAfterSave))
+                        .setNegativeButton("返回", (dialog, which) -> {
+                            if (!playlistDraft.isEmpty()) resumePlaylist(playAfterSave);
+                        }).create());
+            });
+        });
+    }
+
+    private void showPlaybackReport() {
+        VideoStore.State state = videos.snapshot();
+        List<VideoStore.Clip> movies = new ArrayList<>();
+        List<String> rows = new ArrayList<>();
+        for (VideoStore.Clip clip : state.clips) {
+            if (clip.image) continue;
+            movies.add(clip);
+            String detail = clip.id.equals(playingClip) ? videoPlayer.diagnostics() : recentPlayback.get(clip.id);
+            String error = state.playbackErrors.get(clip.id);
+            rows.add(clip.title + "\n" + (detail == null ? "本次尚未播放" : detail)
+                    + (error == null ? "" : "\n" + error));
+        }
+        if (movies.isEmpty()) {
+            showMessageDialog("播放诊断", "当前轮播库只有图片。");
+            return;
+        }
+        present(new AlertDialog.Builder(this).setTitle("播放诊断 · 选视频可生成流畅版")
+                .setItems(rows.toArray(new String[0]), (dialog, index) -> {
+                    VideoStore.Clip clip = movies.get(index);
+                    present(new AlertDialog.Builder(this).setTitle("生成流畅版")
+                            .setMessage(clip.title + "\n将另存一份最高 720p 的视频，占用一个轮播位置。完成后可勾选播放。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("生成", (ignored, which) -> makeSmoothCopy(clip)).create());
+                })
+                .setNegativeButton("返回", null).create());
+    }
+
+    private void makeSmoothCopy(VideoStore.Clip clip) {
+        if (localMediaOperation != null) {
+            toast("请等待当前导入结束");
+            return;
+        }
+        CancellationSignal cancel = new CancellationSignal();
+        localMediaOperation = cancel;
+        AlertDialog progress = showLocalMediaProgress("生成流畅版", clip.title, cancel);
+        localMediaWorker.execute(() -> {
+            String failure = null;
+            try {
+                videos.makeSmoothCopy(clip, () -> !cancel.isCanceled());
+            } catch (VideoStore.Rejected | VideoStore.UploadBusy error) {
+                failure = error.getMessage();
+            } catch (IOException | RuntimeException error) {
+                failure = "生成失败，请检查原文件和剩余空间。";
+            }
+            String message = failure;
+            handler.post(() -> {
+                localMediaOperation = null;
+                dismissDialog(progress);
+                if (!boardVisible || isFinishing() || isDestroyed()) return;
+                if (message == null) openVideoPlaylist(false);
+                else if (!cancel.isCanceled()) showMessageDialog("生成流畅版", message);
             });
         });
     }
@@ -1929,8 +2090,9 @@ public final class BoardActivity extends Activity {
                 .getString(LAST_UPDATE_CHECK_DAY, ""))) {
             checkForUpdate(true);
         }
-        if (updateDownload != null && videos.isReceivingMedia()) {
-            updateDownload.cancel();
+        if (videos.isReceivingMedia()) {
+            nextDownloadAt = Math.max(nextDownloadAt, now + 15_000L);
+            if (updateDownload != null) updateDownload.cancel();
         }
         maybeDownloadUpdate();
     }
@@ -2022,6 +2184,10 @@ public final class BoardActivity extends Activity {
         Log.i("MarketBoardUpdate", "Manifest version " + manifest.versionName
                 + " (" + manifest.versionCode + "), current " + BuildConfig.VERSION_CODE);
         UpdateManager.Manifest next = manifest.versionCode > BuildConfig.VERSION_CODE ? manifest : null;
+        if (pendingUpdate != null && pendingUpdate.versionCode > manifest.versionCode) {
+            if (showResult) showUpdateStatus();
+            return;
+        }
         boolean changed = pendingUpdate == null ? next != null : !pendingUpdate.sameApk(next);
         pendingUpdate = next;
         UpdateManager.remember(this, next);
@@ -2225,7 +2391,26 @@ public final class BoardActivity extends Activity {
                     REQUEST_STORAGE_FOR_INSTALL);
             return;
         }
-        File shared = copyForLegacyInstaller(apk);
+        if (preparingInstall) return;
+        preparingInstall = true;
+        toast("正在准备安装包…");
+        UPDATE_FILES.execute(() -> {
+            File copy;
+            try {
+                copy = copyForLegacyInstaller(apk);
+            } catch (RuntimeException error) {
+                Log.w("MarketBoardUpdate", "Legacy copy failed", error);
+                copy = null;
+            }
+            File shared = copy;
+            handler.post(() -> {
+                preparingInstall = false;
+                if (boardVisible && !isFinishing() && !isDestroyed()) openLegacyPackage(shared);
+            });
+        });
+    }
+
+    private void openLegacyPackage(File shared) {
         if (shared == null) {
             toast("无法准备安装包，请检查电视存储空间，或用 U 盘安装。");
             return;

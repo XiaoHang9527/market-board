@@ -9,7 +9,7 @@
     panel.hidden = false;
     file.addEventListener("change", () => { button.disabled = !file.files.length; });
 
-    button.addEventListener("click", () => {
+    button.addEventListener("click", async () => {
         const archive = file.files[0];
         if (!archive) return;
         if (archive.size <= 0 || archive.size > Number(panel.dataset.limit)) {
@@ -18,15 +18,27 @@
         }
         if (!window.confirm("恢复会替换电视现在的菜价、菜谱、轮播文件和播放设置。确定恢复？")) return;
 
-        const request = new XMLHttpRequest();
         button.disabled = true;
         file.disabled = true;
+        try {
+            const current = await fetch(panel.dataset.url, {cache: "no-store"});
+            if (!current.ok || (await current.text()).trim() !== panel.dataset.version) {
+                throw new Error("内容已变更，请刷新页面核对后再恢复。");
+            }
+        } catch (error) {
+            status.textContent = "无法确认当前菜价与轮播内容，请刷新页面核对后再恢复。";
+            button.disabled = false;
+            file.disabled = false;
+            return;
+        }
+        const request = new XMLHttpRequest();
         status.textContent = "正在发送备份，请保持本页打开。";
         progress.value = 0;
         progress.hidden = false;
         request.open("POST", panel.dataset.url);
         request.setRequestHeader("Content-Type", "application/zip");
         request.setRequestHeader("X-Market-Migration", "1");
+        request.setRequestHeader("X-Market-Restore-Version", panel.dataset.version);
         request.upload.onprogress = event => {
             if (event.lengthComputable) progress.value = Math.floor(100 * event.loaded / event.total);
         };

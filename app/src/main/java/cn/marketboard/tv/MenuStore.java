@@ -91,6 +91,7 @@ final class MenuStore {
         final Published previous;
         /** 只有最近一次操作是导入时，才可撤销到这份完整状态。 */
         final Menu beforeImport;
+        final boolean needsReview;
 
         Menu(long revision, String confirmedDate, List<Item> items, List<String> nameHistory,
              List<String> recipes, String updatedAt) {
@@ -104,6 +105,12 @@ final class MenuStore {
 
         Menu(long revision, String confirmedDate, List<Item> items, List<String> nameHistory,
              List<String> recipes, String updatedAt, Published previous, Menu beforeImport) {
+            this(revision, confirmedDate, items, nameHistory, recipes, updatedAt, previous, beforeImport, false);
+        }
+
+        Menu(long revision, String confirmedDate, List<Item> items, List<String> nameHistory,
+             List<String> recipes, String updatedAt, Published previous, Menu beforeImport, boolean needsReview) {
+            this.needsReview = needsReview;
             this.revision = revision;
             this.confirmedDate = confirmedDate;
             this.items = Collections.unmodifiableList(new ArrayList<>(items));
@@ -115,7 +122,7 @@ final class MenuStore {
         }
 
         boolean isPublished() {
-            return !confirmedDate.isEmpty();
+            return !needsReview && !confirmedDate.isEmpty();
         }
     }
 
@@ -165,10 +172,11 @@ final class MenuStore {
         validateRecipes(recipes);
         boolean onBoard = publish || menu.isPublished();
         boolean pricesChanged = (onBoard && !menu.isPublished()) || !sameItems(items, menu.items);
+        if (!pricesChanged && menu.recipes.equals(recipes)) return menu;
         String confirmed = onBoard && pricesChanged ? today() : menu.confirmedDate;
         return commit(new Menu(menu.revision + 1, confirmed, items,
                 rememberNames(items, menu.nameHistory), recipes, pricesChanged ? now() : menu.updatedAt,
-                pricesChanged ? nextPrevious(menu) : menu.previous));
+                pricesChanged ? nextPrevious(menu) : menu.previous, null, menu.needsReview && !publish));
     }
 
     synchronized Menu saveRecipes(List<String> expected, List<String> recipes) throws IOException, Conflict {
@@ -180,7 +188,7 @@ final class MenuStore {
             return menu;
         }
         return commit(new Menu(menu.revision + 1, menu.confirmedDate, menu.items,
-                menu.nameHistory, recipes, menu.updatedAt, menu.previous));
+                menu.nameHistory, recipes, menu.updatedAt, menu.previous, null, menu.needsReview));
     }
 
     synchronized void saveRecipes(long revision, List<String> recipes) throws IOException, Conflict {
@@ -252,9 +260,9 @@ final class MenuStore {
             Menu imported = decodeMenu(data, menu.revision + 1, confirmed, null);
             Published preImport = nextPrevious(menu);
             Menu undo = new Menu(menu.revision, menu.confirmedDate, menu.items, menu.nameHistory,
-                    menu.recipes, menu.updatedAt, menu.previous);
+                    menu.recipes, menu.updatedAt, menu.previous, null, menu.needsReview);
             restored = new Menu(imported.revision, confirmed, imported.items, imported.nameHistory,
-                    imported.recipes, imported.updatedAt, preImport != null ? preImport : imported.previous, undo);
+                    imported.recipes, imported.updatedAt, preImport != null ? preImport : imported.previous, undo, imported.needsReview);
         } catch (JSONException error) {
             throw new IOException("备份内容无法读取", error);
         }
@@ -268,11 +276,12 @@ final class MenuStore {
             throw new IllegalStateException("没有可撤销的导入，或导入后已保存过改动。");
         }
         return commit(new Menu(menu.revision + 1, before.confirmedDate, before.items,
-                before.nameHistory, before.recipes, before.updatedAt, before.previous));
+                before.nameHistory, before.recipes, before.updatedAt, before.previous, null, before.needsReview));
     }
 
     /** 跨日继续展示已发布的价格。旧版草稿保存前，沿用最近发布的快照。 */
     static Published lastPublished(Menu menu) {
+        if (menu.needsReview) return null;
         if (menu.isPublished()) {
             return new Published(menu.confirmedDate, menu.items, menu.updatedAt);
         }
@@ -429,6 +438,7 @@ final class MenuStore {
             }
             if (items.isEmpty()) throw new IOException("没有可读取的菜价");
             long next = Math.max(System.currentTimeMillis(), revision >= Long.MAX_VALUE - 1 ? 0 : revision + 1);
+            data.put("needsReview", true);
             Menu recovered = decodeMenu(data, next, "", null, items);
             recoveredFromCorruption = true;
             recoveredRows = items.size();
@@ -478,7 +488,8 @@ final class MenuStore {
             }
         }
         return new Menu(revision, confirmedDate, items, rememberNames(items, names), recipes,
-                data.optString("updatedAt", ""), parsePublished(data.optJSONObject("previous")), before);
+                data.optString("updatedAt", ""), parsePublished(data.optJSONObject("previous")), before,
+                data.optBoolean("needsReview", false));
     }
 
     private static List<Item> decodeItems(JSONArray array) throws JSONException {
@@ -585,7 +596,7 @@ final class MenuStore {
      * 无论这次是发布还是存草稿，都记下来——否则跨日先存草稿再沿用，会取到前天的价格。
      */
     private static Published nextPrevious(Menu before) {
-        if (before.confirmedDate.isEmpty()) {
+        if (!before.isPublished()) {
             return before.previous;
         }
         return new Published(before.confirmedDate, before.items, before.updatedAt);
@@ -660,6 +671,7 @@ final class MenuStore {
         data.put("schemaVersion", SCHEMA_VERSION);
         data.put("revision", value.revision);
         data.put("confirmedDate", value.confirmedDate);
+        if (value.needsReview) data.put("needsReview", true);
         data.put("items", encodeItems(value.items));
         data.put("nameHistory", new JSONArray(value.nameHistory));
         data.put("recipes", new JSONArray(value.recipes));
