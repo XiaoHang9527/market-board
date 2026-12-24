@@ -43,6 +43,10 @@ final class VideoFrameSelection {
         return MAX_FRAME_RATE;
     }
 
+    boolean hasSelectedFrame() {
+        return lastKeptUs >= 0;
+    }
+
     boolean keep(long timestampUs) {
         if (timestampUs < 0) return false;
         if (compatibilityMode) {

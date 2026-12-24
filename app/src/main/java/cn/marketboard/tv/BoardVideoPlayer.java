@@ -74,17 +74,19 @@ final class BoardVideoPlayer extends TextureView implements TextureView.SurfaceT
     }
 
     String diagnostics() {
-        String size = inputInfo.isEmpty() ? videoWidth + "×" + videoHeight : inputInfo;
+        String size = inputInfo.isEmpty() ? (videoWidth > 0 && videoHeight > 0
+                ? videoWidth + "×" + videoHeight : "等待画面信息") : inputInfo;
         String detail = size + " · " + (decoder.isEmpty() ? "系统播放器" : decoder);
         if (samples.size() < 2) return detail;
         long[] start = samples.getFirst();
         long[] end = samples.getLast();
         long dropped = end[2] - start[2];
         long total = dropped + end[1] - start[1];
-        if (total <= 0 || dropped < 0) return detail;
+        if (total <= 0 || dropped < 0 || end[1] < start[1]) return detail;
+        String hint = total >= 120 && dropped * 100 >= total * 5 ? "\n掉帧较多，可试用流畅版" : "";
         return detail + String.format(java.util.Locale.ROOT,
                 "\n近 %d 秒掉帧 %.1f%% · 本次最长连续掉帧 %d",
-                (end[0] - start[0]) / 1000, dropped * 100.0 / total, worstDrop);
+                (end[0] - start[0]) / 1000, dropped * 100.0 / total, worstDrop) + hint;
     }
     private long lastFrameTimestamp;
     private long lastProgressAt;

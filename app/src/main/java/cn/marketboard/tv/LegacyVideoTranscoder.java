@@ -49,7 +49,8 @@ final class LegacyVideoTranscoder {
     }
 
     static long convert(File source, File output, File audioOutput, VideoStore.Active active,
-                        boolean smooth, OutputCheck checkOutput) throws IOException {
+                        VideoStore.Quality quality, VideoStore.Conversion progress, long sourceDurationUs,
+                        OutputCheck checkOutput) throws IOException {
         File audioFile = source;
         long audioStartUs = 0;
         MediaFormat sourceVideo;
@@ -66,6 +67,7 @@ final class LegacyVideoTranscoder {
                 }
             }
             stage = "读取或转换音轨";
+            progress.stage("正在处理音轨…");
             int track = opened ? findTrack(audio, "audio/") : -1;
             if (track >= 0) {
                 MediaFormat format = audio.getTrackFormat(track);
@@ -98,13 +100,7 @@ final class LegacyVideoTranscoder {
         // Old TVs can accept the same resolution with the previous, more conservative frame timing.
         boolean[] compatibilityAttempts = Build.VERSION.SDK_INT < Build.VERSION_CODES.N
                 ? new boolean[]{false, true} : new boolean[]{false};
-        Set<Size> sizes = outputSizes(width, height);
-        if (smooth) {
-            sizes.clear();
-            boolean small = Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
-            sizes.add(fit(width, height, small ? 960 : 1280, small ? 540 : 720, MACROBLOCK_ALIGNMENT));
-            sizes.add(fit(width, height, 720, 720, MACROBLOCK_ALIGNMENT));
-        }
+        Set<Size> sizes = outputSizes(width, height, quality);
         for (Size size : sizes) {
             for (boolean software : softwareAttempts) {
                 for (boolean compatible : compatibilityAttempts) {
@@ -115,7 +111,9 @@ final class LegacyVideoTranscoder {
                             + (compatible ? " conservative frame timing" : " timeline frame timing")
                             + ", source fps=" + declaredFrameRate;
                     try {
-                        convert(source, audioFile, audioStartUs, output, size, software, active, selection);
+                        progress.begin(size.getWidth(), size.getHeight(), sourceDurationUs);
+                        convert(source, audioFile, audioStartUs, output, size, software, active, selection, progress);
+                        progress.attemptStage("校验成片");
                         long durationUs = checkOutput.inspect(output);
                         if (compatible) Log.i(TAG, "Video conversion accepted with " + attempt);
                         return durationUs;
@@ -125,7 +123,9 @@ final class LegacyVideoTranscoder {
                             throw new IOException("Could not clear partial conversion", exhausted);
                         }
                         checkActive(active);
-                        Log.w(TAG, "Conversion attempt failed at " + attempt, failure);
+                        Log.w(TAG, "Conversion attempt failed at " + attempt + " / " + progress.current.message, failure);
+                        // Changing only frame timing cannot fix a failure before the first frame.
+                        if (!selection.hasSelectedFrame() && selection.frameRate == 30) break;
                     }
                 }
             }
@@ -147,8 +147,16 @@ final class LegacyVideoTranscoder {
         }
     }
 
-    static Set<Size> outputSizes(int width, int height) {
+    static Set<Size> outputSizes(int width, int height, VideoStore.Quality quality) {
         Set<Size> sizes = new LinkedHashSet<>();
+        if (quality != VideoStore.Quality.HD) {
+            boolean downsize = quality == VideoStore.Quality.SMOOTH_COPY
+                    && Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
+            sizes.add(fit(width, height, downsize ? 960 : 1280, downsize ? 540 : 720, MACROBLOCK_ALIGNMENT));
+            int fallback = downsize ? 480 : 720;
+            sizes.add(fit(width, height, fallback, fallback, MACROBLOCK_ALIGNMENT));
+            return sizes;
+        }
         sizes.add(fit(width, height, MAX_OUTPUT_LONG_EDGE, MAX_OUTPUT_SHORT_EDGE, 2));
         // Some older encoders accept only complete macroblocks, even if they advertise looser alignment.
         sizes.add(fit(width, height, MAX_OUTPUT_LONG_EDGE, MAX_OUTPUT_SHORT_EDGE, MACROBLOCK_ALIGNMENT));
@@ -170,7 +178,8 @@ final class LegacyVideoTranscoder {
     }
 
     private static void convert(File source, File audioFile, long audioStartUs, File output, Size size,
-                                boolean software, VideoStore.Active active, VideoFrameSelection selection)
+                                boolean software, VideoStore.Active active, VideoFrameSelection selection,
+                                VideoStore.Conversion progress)
             throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         MediaExtractor audioExtractor = new MediaExtractor();
@@ -206,25 +215,31 @@ final class LegacyVideoTranscoder {
             format.setInteger(MediaFormat.KEY_FRAME_RATE, selection.frameRate);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             boolean legacySoftware = software && Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
+            progress.attemptStage("启动编码器");
             encoder = configureVideoEncoder(format, software);
             inputSurface = encoder.createInputSurface();
             encoder.start();
 
+            progress.attemptStage("准备画面缩放");
             renderer = new FrameRenderer();
             renderer.open(inputSurface, outputWidth, outputHeight);
             // The legacy software AVC decoder cannot handle 4K. Keep the device decoder for large inputs.
             boolean useSoftwareDecoder = legacySoftware && AVC.equals(mime)
                     && isFullHdBounded(width, height);
+            progress.attemptStage("启动解码器");
             decoder = useSoftwareDecoder ? MediaCodec.createByCodecName("OMX.google.h264.decoder")
                     : MediaCodec.createDecoderByType(mime);
             decoder.configure(input, renderer.output(), null, 0);
             decoder.start();
 
+            progress.attemptStage("创建输出文件");
             muxer = new MediaMuxer(output.getPath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             if (rotation == 90 || rotation == 180 || rotation == 270) muxer.setOrientationHint(rotation);
             int outAudio = audio < 0 ? -1 : muxer.addTrack(audioExtractor.getTrackFormat(audio));
             if (fallback == null) extractor.selectTrack(video);
-            int frames = encode(extractor, fallback, decoder, encoder, renderer, muxer, active, selection);
+            progress.attemptStage("等待首帧");
+            int frames = encode(extractor, fallback, decoder, encoder, renderer, muxer, active, selection, progress);
+            progress.attemptStage("封装视频");
             if (outAudio >= 0) copyAudio(audioExtractor, audio, muxer, outAudio, audioStartUs, active);
             muxer.stop();
             Log.i(TAG, "Video conversion completed: " + width + "x" + height + " " + mime + " → " + outputWidth + "x" + outputHeight
@@ -293,7 +308,7 @@ final class LegacyVideoTranscoder {
 
     private static int encode(MediaExtractor extractor, Mp4TrackSource fallback, MediaCodec decoder, MediaCodec encoder,
                               FrameRenderer renderer, MediaMuxer muxer, VideoStore.Active active,
-                              VideoFrameSelection selection) throws IOException {
+                              VideoFrameSelection selection, VideoStore.Conversion progress) throws IOException {
         MediaCodec.BufferInfo decoded = new MediaCodec.BufferInfo();
         MediaCodec.BufferInfo encoded = new MediaCodec.BufferInfo();
         boolean inputEnded = false;
@@ -312,7 +327,7 @@ final class LegacyVideoTranscoder {
             }
 
             // Drain the encoder before submitting another frame to its input surface.
-            int index = encoder.dequeueOutputBuffer(encoded, 10_000);
+            int index = encoder.dequeueOutputBuffer(encoded, decoderEnded ? 10_000 : 0);
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 if (outVideo >= 0) throw new IOException("Encoder changed format mid-stream");
                 outVideo = muxer.addTrack(encoder.getOutputFormat());
@@ -326,6 +341,7 @@ final class LegacyVideoTranscoder {
                         buffer.limit(encoded.offset + encoded.size);
                         muxer.writeSampleData(outVideo, buffer, encoded);
                         lastEncodedUs = Math.max(lastEncodedUs, encoded.presentationTimeUs);
+                        progress.frame(lastEncodedUs);
                         frames++;
                         lastProgress = SystemClock.elapsedRealtime();
                     }

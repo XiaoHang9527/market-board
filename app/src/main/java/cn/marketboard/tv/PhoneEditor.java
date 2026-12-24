@@ -275,7 +275,8 @@ final class PhoneEditor extends NanoHTTPD {
                 }
             }
             String id = request.getHeaders().get("x-market-upload-id");
-            if (videos.receive(request.getInputStream(), bytes, name, id, () -> !closed)) {
+            boolean smooth = "smooth".equals(request.getHeaders().get("x-market-video-quality"));
+            if (videos.receive(request.getInputStream(), bytes, name, id, () -> !closed, smooth)) {
                 onVideoChange.run();
             }
             return uploadStateResponse(VideoStore.UploadState.SAVED);
@@ -304,6 +305,17 @@ final class PhoneEditor extends NanoHTTPD {
         synchronized (videos) {
             VideoStore.UploadState state = request.getMethod() == Method.DELETE
                     ? videos.cancelUpload(id) : videos.uploadState(id);
+            if (state == VideoStore.UploadState.PROCESSING) {
+                VideoStore.Progress progress = videos.uploadProgress(id);
+                if (progress != null) {
+                    Response response = uploadResponse(Response.Status.ACCEPTED, progress.message);
+                    response.addHeader("X-Market-Upload-State", state.name());
+                    if (progress.percent >= 0) {
+                        response.addHeader("X-Market-Conversion-Percent", Integer.toString(progress.percent));
+                    }
+                    return response;
+                }
+            }
             if (state != VideoStore.UploadState.FAILED) return uploadStateResponse(state);
             Response response = uploadResponse(Response.Status.BAD_REQUEST, videos.uploadFailure(id));
             response.addHeader("X-Market-Upload-State", state.name());
@@ -762,7 +774,11 @@ final class PhoneEditor extends NanoHTTPD {
                         + "<input id=\"video-file\" type=\"file\" accept=\"image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,video/*,.mp4,.mov,.m4v,.3gp,.webm,.mkv\" multiple hidden>"
                         + "<p>图片支持 JPG、PNG、WebP，每张最多 ").append(UploadedImage.MAX_MIB)
                 .append(" MB，轮播时每张显示 ").append(UploadedImage.DISPLAY_MS / 1000)
-                .append(" 秒。视频优先转换至最高 1080p，可上传长视频。电视需要同时存放原片、成片和临时音频。</p>")
+                .append(" 秒。</p>")
+                .append("<label for=\"video-quality\">本次视频画质</label>"
+                        + "<select id=\"video-quality\"><option value=\"hd\">高清优先 · 最高 1080p</option>"
+                        + "<option value=\"smooth\">流畅优先 · 最高 720p</option></select>"
+                        + "<p>旧电视播放卡顿时可选流畅优先。图片不受影响。手机发送原片，电视负责转换，请预留原片、成片和临时音频的空间。</p>")
                 .append("<p id=\"video-storage-info\">轮播库已用 ")
                 .append(formatSpace(state.usedBytes)).append(" · 成片还可占用 ")
                 .append(formatSpace(state.libraryAvailableBytes)).append(" · 电视可用暂存空间 ")

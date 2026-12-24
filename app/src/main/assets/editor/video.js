@@ -1,6 +1,7 @@
 (() => {
     const panel = document.getElementById("video-upload");
     const fileInput = document.getElementById("video-file");
+    const quality = document.getElementById("video-quality");
     const upload = document.getElementById("send-video");
     const cancel = document.getElementById("cancel-video");
     const refreshList = document.getElementById("refresh-video-list");
@@ -106,6 +107,7 @@
     function setBusy(locked) {
         busy = locked;
         fileInput.disabled = locked;
+        quality.disabled = locked || !!batch;
         refreshList.disabled = locked;
         if (locked) {
             controls = Array.from(document.querySelectorAll("form button, form input:not([type=hidden])"),
@@ -231,17 +233,18 @@
         const xhr = uploadRequest(method, entry.id);
         checkRequest = xhr;
         xhr.timeout = 8000;
-        progress.hidden = true;
+        if (method === "DELETE") progress.hidden = true;
         cancel.hidden = mode === "cancel";
         if (method === "DELETE") {
             showStatus(label() + "，正在请求电视取消…");
-        } else if (mode === "resume") {
+        } else if (mode === "resume" && !checkTimer) {
             showStatus(label() + "，正在查询电视接收状态…");
         }
 
         function disconnected() {
             if (checkRequest !== xhr) return;
             checkRequest = null;
+            progress.hidden = true;
             if (mode === "observe") {
                 showStatus(label() + "，暂时无法确认电视处理状态，仍在等待本次上传回执。");
                 scheduleCheck(entry, mode);
@@ -264,7 +267,15 @@
                 finishCancellation(entry, false);
             } else if (state === "SENDING" || state === "PROCESSING" || state === "CANCELLING") {
                 let activity = "电视正在接收原片…";
-                if (state === "PROCESSING") activity = entry.image ? "电视正在检查图片…" : "电视正在转换视频…";
+                progress.hidden = true;
+                if (state === "PROCESSING") {
+                    activity = xhr.responseText || "电视正在处理文件…";
+                    const percent = xhr.getResponseHeader("X-Market-Conversion-Percent");
+                    if (/^[0-9]{1,2}$/.test(percent)) {
+                        progress.value = Number(percent);
+                        progress.hidden = false;
+                    }
+                }
                 if (state === "CANCELLING") activity = "电视正在停止并清理临时文件…";
                 showStatus(label() + "，" + activity);
                 scheduleCheck(entry, mode);
@@ -289,6 +300,7 @@
         progress.value = 0;
         progress.hidden = false;
         cancel.hidden = false;
+        let sent = false;
         showStatus(label() + (resend ? "，正在重新发送…" : "，正在上传原片…"));
         xhr.upload.onprogress = event => {
             if (request === xhr && event.lengthComputable && event.total > 0) {
@@ -297,6 +309,7 @@
         };
         xhr.upload.onload = () => {
             if (request !== xhr) return;
+            sent = true;
             progress.hidden = true;
             showStatus(label() + "，手机已发送，正在确认电视处理状态…");
             check(entry, "observe");
@@ -316,7 +329,12 @@
             }
         };
         xhr.onerror = () => {
-            if (request === xhr) {
+            if (request !== xhr) return;
+            if (sent) {
+                // A long conversion may outlive the POST connection. Query the same ID before retrying.
+                stopRequests();
+                check(entry, "resume");
+            } else {
                 settle(false, "连接中断。可以查询进度或重试，未收全的文件需要从头重传。", true);
             }
         };
@@ -324,6 +342,7 @@
         attempts.set(entry.key, entry.id);
         saveAttempts();
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        if (entry.smooth) xhr.setRequestHeader("X-Market-Video-Quality", "smooth");
         xhr.setRequestHeader("X-Video-Name", encodeURIComponent(entry.file.name));
         xhr.send(entry.file);
     }
@@ -336,6 +355,7 @@
 
     fileInput.addEventListener("change", () => {
         batch = null;
+        quality.disabled = false;
         upload.textContent = "上传到电视";
         upload.disabled = !fileInput.files.length;
         results.textContent = "";
@@ -351,11 +371,12 @@
                 showStatus("一次最多选 " + maxFiles + " 个文件，请减少选择后再上传。", true);
                 return;
             }
-            const entries = Array.from(fileInput.files, file => ({
-                file,
-                image: file.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|heif|avif|gif|bmp)$/i.test(file.name),
-                key: JSON.stringify([file.name, file.size, file.lastModified])
-            }));
+            const entries = Array.from(fileInput.files, file => {
+                const image = file.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|heif|avif|gif|bmp)$/i.test(file.name);
+                const smooth = !image && quality.value === "smooth";
+                const key = JSON.stringify([file.name, file.size, file.lastModified]) + (smooth ? ":smooth" : "");
+                return { file, image, smooth, key };
+            });
             batch = { entries, next: 0, saved: 0, rejected: 0 };
         }
         setBusy(true);

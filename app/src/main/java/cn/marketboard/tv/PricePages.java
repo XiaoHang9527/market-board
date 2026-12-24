@@ -1,6 +1,7 @@
 package cn.marketboard.tv;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -9,6 +10,49 @@ import java.util.List;
  */
 final class PricePages {
     static final int ROWS = 8;
+    private static final int MAX_TICKER_ITEMS = 4;
+
+    /** Sort a display copy only. Keep the stored order within each category. */
+    static List<MenuStore.Item> ordered(List<MenuStore.Item> items, boolean availableFirst) {
+        if (!availableFirst) return items;
+        List<MenuStore.Item> sorted = new ArrayList<>(items);
+        Collections.sort(sorted, (a, b) -> Integer.compare(rank(a), rank(b)));
+        return sorted;
+    }
+
+    private static int rank(MenuStore.Item item) {
+        return item.soldOut ? 2 : item.featured ? 0 : 1;
+    }
+
+    /** Exclusive end indexes. Prefer fewer pages, then balance counts, keeping the first page fuller. */
+    static List<Integer> tickerEnds(int[] widths, int budget) {
+        int n = widths.length;
+        int[] next = new int[n + 1];
+        int[] cost = new int[n + 1];
+        int pageCost = 1 + n * MAX_TICKER_ITEMS * MAX_TICKER_ITEMS;
+        for (int i = n - 1; i >= 0; i--) {
+            cost[i] = Integer.MAX_VALUE;
+            int used = 0;
+            for (int j = i; j < n && j < i + MAX_TICKER_ITEMS; j++) {
+                used += widths[j];
+                if (j > i && used > budget) break;
+                int empty = MAX_TICKER_ITEMS - (j + 1 - i);
+                int score = pageCost + empty * empty + cost[j + 1];
+                if (score <= cost[i]) {
+                    cost[i] = score;
+                    next[i] = j + 1;
+                }
+            }
+        }
+        List<Integer> ends = new ArrayList<>();
+        for (int i = 0; i < n; i = next[i]) ends.add(next[i]);
+        return ends;
+    }
+
+    static int step(int page, int direction, int count) {
+        return count <= 1 ? 0 : (page + direction + count) % count;
+    }
+
     private final List<MenuStore.Item> featured = new ArrayList<>();
     private final List<MenuStore.Item> rotating = new ArrayList<>();
     private final int total;
@@ -46,9 +90,11 @@ final class PricePages {
     List<MenuStore.Item> at(int page) {
         // 每页行数均匀分配，避免末页只剩一两样、大半屏空白。
         int pages = count();
-        int perPage = (rotating.size() + pages - 1) / pages;
-        int start = Math.min(Math.max(0, page) * perPage, rotating.size());
-        int end = Math.min(start + perPage, rotating.size());
+        int base = rotating.size() / pages;
+        int extra = rotating.size() % pages;
+        int current = Math.max(0, Math.min(page, pages - 1));
+        int start = current * base + Math.min(current, extra);
+        int end = start + base + (current < extra ? 1 : 0);
         return rotating.subList(start, end);
     }
 }

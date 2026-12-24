@@ -72,13 +72,62 @@ final class VideoStore {
         UploadCancelled() { super("已取消上传，未保存这个文件。"); }
     }
 
+    enum Quality { HD, SMOOTH, SMOOTH_COPY }
+
+    static final class Progress {
+        final String message;
+        final int percent;
+
+        Progress(String message, int percent) {
+            this.message = message;
+            this.percent = percent;
+        }
+    }
+
+    // Only the worker writes these counters. Publish one immutable snapshot per percent or stage.
+    static final class Conversion {
+        volatile Progress current = new Progress("正在检查文件…", -1);
+        private String label;
+        private int attempt;
+        private long firstUs;
+        private long durationUs;
+
+        void stage(String message) {
+            current = new Progress(message, -1);
+        }
+
+        void begin(int width, int height, long duration) {
+            durationUs = duration;
+            firstUs = -1;
+            label = "第 " + (++attempt) + " 次转换 · " + width + "×" + height;
+            attemptStage("读取原片");
+        }
+
+        void attemptStage(String phase) {
+            stage(label + " · " + phase);
+        }
+
+        void frame(long timestampUs) {
+            if (timestampUs < 0 || durationUs <= 0) return;
+            if (firstUs < 0) firstUs = timestampUs;
+            int percent = (int) Math.min(99, (timestampUs - firstUs) * 100.0 / durationUs);
+            if (percent > current.percent) current = new Progress(label + " · 转码 " + percent + "%", percent);
+        }
+    }
+
     private static final class UploadJob implements Active {
         final String id;
         private final Active connection;
         volatile boolean processing;
         volatile boolean cancelled;
 
-        UploadJob(String id, Active connection) {
+        final boolean local;
+        final String sourceId;
+        final Conversion conversion = new Conversion();
+
+        UploadJob(String id, Active connection, boolean local, String sourceId) {
+            this.local = local;
+            this.sourceId = sourceId;
             this.id = id;
             this.connection = connection;
         }
@@ -241,6 +290,10 @@ final class VideoStore {
         }
     }
 
+    synchronized String playbackError(String id) {
+        return playbackErrors.get(id);
+    }
+
     synchronized State snapshot() {
         long used = usedBytes();
         long libraryAvailable = clips.size() >= MAX_VIDEOS ? 0 : Math.max(0, LIBRARY_LIMIT_BYTES - used);
@@ -332,6 +385,9 @@ final class VideoStore {
         List<Clip> next = new ArrayList<>(clips);
         for (Clip clip : clips) {
             if (clip.id.equals(id)) {
+                if (uploadJob != null && id.equals(uploadJob.sourceId)) {
+                    throw new Rejected("正在用这条视频生成流畅版，请完成或取消后再删除。");
+                }
                 next.remove(clip);
                 saveLibrary(next);
                 if (!clip.file.delete()) Log.w(TAG, "Could not remove an unlisted video");
@@ -499,6 +555,20 @@ final class VideoStore {
         return null;
     }
 
+    synchronized Progress uploadProgress(String id) {
+        return uploadJob != null && !uploadJob.local && id.equals(uploadJob.id) && uploadJob.processing
+                ? uploadJob.conversion.current : null;
+    }
+
+    synchronized boolean isConvertingVideo() {
+        return uploadJob != null && uploadJob.processing && uploadJob.conversion.current.percent >= 0;
+    }
+
+    synchronized Progress localProgress() {
+        return uploadJob != null && uploadJob.local && uploadJob.processing
+                ? uploadJob.conversion.current : null;
+    }
+
     synchronized String uploadFailure(String id) {
         return uploadFailures.get(id);
     }
@@ -529,17 +599,21 @@ final class VideoStore {
     }
 
     boolean receive(InputStream input, long length, String filename, String uploadId, Active connection) throws IOException {
-        return receive(input, length, filename, uploadId, connection, false, false);
+        return receive(input, length, filename, uploadId, connection, false);
+    }
+
+    boolean receive(InputStream input, long length, String filename, String uploadId, Active connection,
+                    boolean smooth) throws IOException {
+        return receive(input, length, filename, uploadId, connection, false,
+                smooth ? Quality.SMOOTH : Quality.HD, null);
     }
 
     boolean receiveLocal(InputStream input, long length, String filename, String id, Active active) throws IOException {
-        return receive(input, length, filename, id, active, true, false);
+        return receive(input, length, filename, id, active, true, Quality.HD, null);
     }
 
     void makeSmoothCopy(Clip clip, Active active) throws IOException {
-        try (FileInputStream input = new FileInputStream(clip.file)) {
-            receive(input, clip.size, "流畅版 · " + clip.title, null, active, true, true);
-        }
+        receive(null, clip.size, "流畅版 · " + clip.title, null, active, true, Quality.SMOOTH_COPY, clip);
     }
 
     synchronized boolean hasLocalImport(String id) {
@@ -548,9 +622,9 @@ final class VideoStore {
     }
 
     private boolean receive(InputStream input, long length, String filename, String uploadId, Active connection,
-                            boolean local, boolean smooth) throws IOException {
+                            boolean local, Quality quality, Clip original) throws IOException {
         boolean unknownLength = local && length < 0;
-        boolean imageName = UploadedImage.isImageName(filename);
+        boolean imageName = original == null && UploadedImage.isImageName(filename);
         if (imageName && length > UploadedImage.MAX_BYTES) throw imageTooLarge();
         if (uploadId != null && !validUploadId(uploadId)) {
             throw new Rejected("上传编号无效，请重新选择视频。");
@@ -558,8 +632,15 @@ final class VideoStore {
         if (!unknownLength && length <= 0) {
             throw new Rejected("请选择一个非空文件。");
         }
-        UploadJob job = new UploadJob(uploadId, connection);
+        UploadJob job = new UploadJob(uploadId, connection, local, original == null ? null : original.id);
         synchronized (this) {
+            if (original != null) {
+                Clip current = findClip(original.id);
+                if (current == null || current.image || !current.file.equals(original.file)
+                        || current.size != original.size || !current.isIntact()) {
+                    throw new Rejected("原视频已变化或丢失，请刷新轮播列表。");
+                }
+            }
             if (cancelledUploads.contains(uploadId)) throw new UploadCancelled();
             if (!uploading.compareAndSet(false, true)) throw new UploadBusy();
             uploadFailures.remove(uploadId);
@@ -592,23 +673,27 @@ final class VideoStore {
             if (!directory.isDirectory() && !directory.mkdirs()) {
                 throw new IOException("无法创建视频目录");
             }
-            long diskSpace = diskAvailableBytes();
-            if (length > diskSpace) throw insufficientSpace();
-            if (length > UploadedImage.MAX_BYTES && diskSpace - length < MIN_VIDEO_WORK_BYTES) {
-                throw insufficientVideoSpace();
-            }
-            try (FileOutputStream output = new FileOutputStream(staging)) {
-                if (unknownLength) {
-                    length = copyLocalFile(input, output, diskSpace, imageName, job);
-                } else {
-                    copyUpload(input, output, length, job);
+            File source = original == null ? staging : original.file;
+            BitmapFactory.Options imageBounds = null;
+            if (original == null) {
+                long diskSpace = diskAvailableBytes();
+                if (length > diskSpace) throw insufficientSpace();
+                if (length > UploadedImage.MAX_BYTES && diskSpace - length < MIN_VIDEO_WORK_BYTES) {
+                    throw insufficientVideoSpace();
                 }
-                output.getFD().sync();
+                try (FileOutputStream output = new FileOutputStream(staging)) {
+                    if (unknownLength) {
+                        length = copyLocalFile(input, output, diskSpace, imageName, job);
+                    } else {
+                        copyUpload(input, output, length, job);
+                    }
+                    output.getFD().sync();
+                }
             }
-            if (job.cancelled) throw new UploadCancelled();
+            if (!job.isActive()) throw new UploadCancelled();
             job.processing = true;
-            BitmapFactory.Options imageBounds = UploadedImage.bounds(staging);
-            boolean image = imageName || UploadedImage.isImage(imageBounds);
+            if (original == null) imageBounds = UploadedImage.bounds(staging);
+            boolean image = original == null && (imageName || UploadedImage.isImage(imageBounds));
             File stored;
             long durationUs;
             if (image) {
@@ -621,27 +706,28 @@ final class VideoStore {
                 }
                 stored = staging;
                 durationUs = 0;
-            } else if (!smooth && length <= snapshot().libraryAvailableBytes
-                    && canKeepOriginal(staging, filename, job)) {
+            } else if (original == null && length <= snapshot().libraryAvailableBytes
+                    && canKeepOriginal(staging, filename, job, quality)) {
                 durationUs = inspectVideo(staging, true, job);
                 stored = staging;
                 Log.i(TAG, "Accepted compatible AVC MP4 without transcoding");
             } else {
                 if (!job.isActive()) throw new UploadCancelled();
                 if (diskAvailableBytes() < MIN_VIDEO_WORK_BYTES) throw insufficientVideoSpace();
-                inspectVideo(staging, false, job);
+                long sourceDuration = inspectVideo(source, false, job);
                 ConversionStorage storage = new ConversionStorage(job);
                 try {
-                    durationUs = LegacyVideoTranscoder.convert(staging, converted, convertedAudio, storage, smooth,
+                    durationUs = LegacyVideoTranscoder.convert(source, converted, convertedAudio, storage,
+                            quality, job.conversion, sourceDuration,
                             result -> inspectVideo(result, true, storage));
                 } catch (IOException | RuntimeException error) {
-                    if (job.cancelled) throw new UploadCancelled();
+                    if (!job.isActive()) throw new UploadCancelled();
                     if (storage.libraryFull) throw librarySpaceExceeded();
                     if (storage.insufficient || diskAvailableBytes() == 0) throw insufficientVideoSpace();
                     if (error instanceof Rejected) throw (Rejected) error;
                     Log.w(TAG, "Video conversion failed", error);
-                    throw new Rejected("视频已收全，画面转换或成片校验失败。"
-                            + COMPATIBLE_EXPORT);
+                    throw new Rejected("转换未完成，最后停在「" + job.conversion.current.message + "」。"
+                            + (original == null ? COMPATIBLE_EXPORT : "已保留原视频。"));
                 }
                 try (FileOutputStream output = new FileOutputStream(converted, true)) {
                     output.getFD().sync();
@@ -649,11 +735,10 @@ final class VideoStore {
                 if (diskAvailableBytes() == 0) throw insufficientVideoSpace();
                 stored = converted;
             }
+            job.conversion.stage("正在保存到轮播库…");
             long storedLength = stored.length();
             synchronized (this) {
-                if (!job.isActive()) {
-                    throw new IOException("上传连接已关闭");
-                }
+                if (!job.isActive()) throw new UploadCancelled();
                 String id = uploadId == null ? UUID.randomUUID().toString().replace("-", "") : uploadId;
                 if (storedLength > LIBRARY_LIMIT_BYTES - usedBytes()) throw librarySpaceExceeded();
                 File destination = fileFor(id, image);
@@ -911,7 +996,7 @@ final class VideoStore {
     }
 
     // Skip encoding only for conventional MP4s with one AVC track and optional AAC.
-    private static boolean canKeepOriginal(File file, String name, Active active) {
+    private static boolean canKeepOriginal(File file, String name, Active active, Quality quality) {
         if (name == null || !name.toLowerCase(java.util.Locale.ROOT).endsWith(".mp4")) return false;
         MediaExtractor extractor = new MediaExtractor();
         try (java.io.DataInputStream input = new java.io.DataInputStream(new FileInputStream(file))) {
@@ -925,7 +1010,7 @@ final class VideoStore {
                 MediaFormat format = extractor.getTrackFormat(i);
                 String mime = format.getString(MediaFormat.KEY_MIME);
                 if ("video/avc".equals(mime) && video < 0) {
-                    if (!fitsPlayback(format, file.length())) return false;
+                    if (!fitsPlayback(format, file.length(), quality)) return false;
                     video = i;
                 } else if (VideoAudioTranscoder.AAC.equals(mime) && audio < 0) {
                     if (format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > 2) return false;
@@ -956,17 +1041,17 @@ final class VideoStore {
         }
     }
 
-    private static boolean fitsPlayback(MediaFormat format, long bytes) {
+    private static boolean fitsPlayback(MediaFormat format, long bytes, Quality quality) {
         int width = format.getInteger(MediaFormat.KEY_WIDTH);
         int height = format.getInteger(MediaFormat.KEY_HEIGHT);
         int rate = LegacyVideoTranscoder.readFrameRate(format);
         if (width < 1 || height < 1 || rate <= 0 || rate > 30
                 || !LegacyVideoTranscoder.isFullHdBounded(width, height)) return false;
         if (format.containsKey("rotation-degrees") && format.getInteger("rotation-degrees") != 0) return false;
-        boolean legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
-        if (legacy && (Math.max(width, height) > 1280 || Math.min(width, height) > 720)) return false;
+        boolean conservative = quality == Quality.SMOOTH || Build.VERSION.SDK_INT < Build.VERSION_CODES.N;
+        if (conservative && (Math.max(width, height) > 1280 || Math.min(width, height) > 720)) return false;
         long duration = format.getLong(MediaFormat.KEY_DURATION);
-        return duration > 0 && bytes * 8_000_000.0 / duration <= (legacy ? 4_000_000 : 8_000_000);
+        return duration > 0 && bytes * 8_000_000.0 / duration <= (conservative ? 4_000_000 : 8_000_000);
     }
 
     private static long inspectVideo(File file, boolean converted, Active active) throws IOException {

@@ -22,11 +22,109 @@ public final class StoreRegression {
         File root = new File(args[0]);
         boolean videoOnly = args.length > 1 && "video".equals(args[1]);
         testFrameSelection();
+        testConversionProgress();
+        testQuality();
         testFrameRateMetadata();
-        if (!videoOnly) testMenu(directory(root, "menus"));
+        if (!videoOnly) {
+            testPriceDisplay();
+            testMenu(directory(root, "menus"));
+        }
         testVideos(directory(root, "videos"), new File(root, "sample.mp4"));
         String menu = videoOnly ? "" : "menu recovery, draft publication, backup/undo, ";
         System.out.println("PASS: " + menu + "video recovery, quota, upload and removal");
+    }
+
+    private static void testPriceDisplay() {
+        require("2.4".equals(MenuStore.adjustedPrice("2.30", 10)), "add one jiao exactly");
+        require("3.99".equals(MenuStore.adjustedPrice("4.99", -100)), "preserve cents");
+        require("0".equals(MenuStore.adjustedPrice("0.10", -10)), "zero price boundary");
+        for (String input : new String[]{"0", "999.99", "", "0.001", "-2", "1e1"}) {
+            try {
+                MenuStore.adjustedPrice(input, input.equals("0") ? -10 : 100);
+                throw new AssertionError("invalid adjustment " + input);
+            } catch (IllegalArgumentException expected) { }
+        }
+        require(PricePages.tickerEnds(new int[]{2, 2, 2, 2, 2}, 8).equals(Arrays.asList(3, 5)),
+                "five short labels split three and two");
+        require(PricePages.tickerEnds(new int[]{9, 3, 3}, 8).equals(Arrays.asList(1, 3)),
+                "wide name isolated");
+        require(PricePages.tickerEnds(new int[0], 0).isEmpty(), "empty ticker");
+        require(PricePages.step(0, -1, 6) == 5 && PricePages.step(5, 1, 6) == 0
+                && PricePages.step(0, 1, 1) == 0, "remote page wrap");
+
+        MenuStore.Item out = new MenuStore.Item("售罄", "2", "斤", true, true);
+        MenuStore.Item first = new MenuStore.Item("番茄", "2", "斤", false);
+        MenuStore.Item pick = new MenuStore.Item("主推", "3", "斤", false, true);
+        MenuStore.Item last = new MenuStore.Item("菠菜", "4", "斤", false);
+        java.util.List<MenuStore.Item> original = Arrays.asList(out, first, pick, last);
+        require(PricePages.ordered(original, true).equals(Arrays.asList(pick, first, last, out))
+                && PricePages.ordered(original, false).get(0) == out, "stable order without mutating the menu");
+        for (int n = 1; n <= MenuStore.MAX_ITEMS; n++) {
+            java.util.List<MenuStore.Item> items = new java.util.ArrayList<>();
+            int[] widths = new int[n];
+            for (int i = 0; i < n; i++) {
+                items.add(new MenuStore.Item("菜" + i, "999.99", "公斤", i == 1, i < 3));
+                widths[i] = 250;
+            }
+            PricePages pages = new PricePages(items);
+            java.util.Set<MenuStore.Item> shown = new java.util.HashSet<>(pages.featured());
+            int min = 8, max = 0;
+            for (int p = 0; p < pages.count(); p++) {
+                java.util.List<MenuStore.Item> rows = pages.at(p);
+                min = Math.min(min, rows.size());
+                max = Math.max(max, rows.size());
+                for (MenuStore.Item item : rows) require(shown.add(item), "no duplicate prices");
+            }
+            require(min >= 1 && max <= 8 && max - min <= 1 && shown.containsAll(items),
+                    "balanced split pages cover every price");
+            require(PricePages.tickerEnds(widths, 1200).size() == (n + 3) / 4, "four short labels per page");
+            for (int i = 0; i < n; i++) widths[i] = 230 + (i * 137) % 540;
+            int start = 0;
+            for (int end : PricePages.tickerEnds(widths, 1200)) {
+                int used = 0;
+                for (int i = start; i < end; i++) used += widths[i];
+                require(end > start && end <= start + 4 && used <= 1200, "ticker fits its width budget");
+                start = end;
+            }
+            require(start == n, "ticker covers all prices");
+        }
+    }
+
+    private static void testConversionProgress() {
+        VideoStore.Conversion progress = new VideoStore.Conversion();
+        progress.begin(1920, 1080, 10_000_000);
+        progress.frame(3_000_000);
+        require(progress.current.percent == 0, "normalize time offset");
+        progress.frame(8_000_000);
+        progress.frame(7_000_000);
+        require(progress.current.percent == 50, "monotone progress within attempt");
+        progress.frame(14_000_000);
+        require(progress.current.percent == 99, "do not claim completion before validation");
+        progress.begin(1280, 720, 10_000_000);
+        require(progress.current.percent < 0 && progress.current.message.contains("第 2 次")
+                && progress.current.message.contains("1280×720"), "retry reports its own output size");
+        progress.frame(0);
+        require(progress.current.percent == 0, "retry resets timing");
+        progress.attemptStage("校验成片");
+        require(progress.current.percent < 0 && progress.current.message.contains("1280×720")
+                && progress.current.message.contains("校验成片"), "validation identifies attempt without percentage");
+    }
+
+    private static void testQuality() {
+        android.util.Size hd = LegacyVideoTranscoder.outputSizes(3840, 2160, VideoStore.Quality.HD).iterator().next();
+        require(hd.getWidth() == 1920 && hd.getHeight() == 1080, "default HD priority");
+        for (android.util.Size size : LegacyVideoTranscoder.outputSizes(2160, 3840, VideoStore.Quality.SMOOTH)) {
+            require(size.getWidth() <= 720 && size.getHeight() <= 1280, "portrait smooth limit");
+        }
+        android.util.Size smooth = LegacyVideoTranscoder.outputSizes(1280, 720,
+                VideoStore.Quality.SMOOTH).iterator().next();
+        require(smooth.getWidth() == 1280 && smooth.getHeight() == 720, "preserve 720p on upload");
+        android.util.Size copy = LegacyVideoTranscoder.outputSizes(1280, 720,
+                VideoStore.Quality.SMOOTH_COPY).iterator().next();
+        require(copy.getWidth() < 1280 && copy.getHeight() < 720, "reduce existing 720p for a second copy");
+        for (android.util.Size size : LegacyVideoTranscoder.outputSizes(720, 720, VideoStore.Quality.SMOOTH_COPY)) {
+            require(size.getWidth() <= 540 && size.getHeight() <= 540, "square retry stays below source");
+        }
     }
 
     private static void testFrameSelection() {
@@ -137,6 +235,28 @@ public final class StoreRegression {
         require(DailyMenu.batch("2026-02-31") == 0 && DailyMenu.batch("2026-02-28") > 0, "strict menu dates");
     }
 
+    private static void testCancelCopy(VideoStore store, VideoStore.Clip original, File media) throws Exception {
+        long revision = store.snapshot().revision;
+        try {
+            store.makeSmoothCopy(original, () -> {
+                require(!new File(media, "incoming.part").exists(), "copy reads original directly");
+                try {
+                    store.remove(revision, original.id);
+                    throw new AssertionError("removed source during conversion");
+                } catch (VideoStore.Rejected expected) {
+                    require(expected.getMessage().contains("流畅版"), "source deletion guard");
+                } catch (java.io.IOException unexpected) {
+                    throw new AssertionError(unexpected);
+                }
+                return false;
+            });
+            throw new AssertionError("cancelled copy saved");
+        } catch (VideoStore.UploadCancelled expected) {
+            require(original.isIntact() && store.snapshot().revision == revision
+                    && !store.isReceivingMedia() && store.localProgress() == null, "cancel keeps original and ends job");
+        }
+    }
+
     private static void testVideos(File root, File sample) throws Exception {
         File media = directory(root, "board-media");
         String first = "00000000000000000000000000000001";
@@ -197,6 +317,7 @@ public final class StoreRegression {
                 "uploaded video persisted with size and duration");
         checkConvertedVideo(sample, uploaded.file);
         require(!uploaded.selected, "upload keeps a custom playlist");
+        testCancelCopy(restarted, uploaded, media);
         restarted.saveSelection(state.revision, Collections.singletonList(uploaded.id));
         state = restarted.snapshot();
         restarted.remove(state.revision, first);

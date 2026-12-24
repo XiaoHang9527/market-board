@@ -1,10 +1,10 @@
 {
-  "versionCode": 76,
-  "versionName": "0.17.49",
-  "apkUrl": "https://github.com/XiaoHang9527/market-board/releases/download/v0.17.49/market-board-tv.apk",
-  "size": 10316567,
-  "sha256": "5ecc22043476bdc9413a27d9dccc2831fb94c3277aa9ead498812d7955e4c159",
+  "versionCode": 78,
+  "versionName": "0.17.51",
+  "apkUrl": "https://github.com/XiaoHang9527/market-board/releases/download/v0.17.51/market-board-tv.apk",
+  "size": 10322511,
+  "sha256": "55935959f7595f13909b94f75eb43ec4abd0ea387d638f680289fcc5c53e1deb",
   "minSdk": 21,
-  "notes": "菜价异常恢复后须核价，完整备份恢复增加冲突检查。新素材仅入库，勾选保存后加入轮播。新增播放诊断、流畅版、兼容 MP4 直存、MOV 读取回退和全屏在售主推优先。更新首选 Gitee，失败自动切换 GitHub，支持断点续传。",
+  "notes": "全屏菜价按文字宽度每组最多显示 4 样，分栏分页更均匀。管理中可分别选择两种布局的排序和三档换页速度。首页按上下键翻价，15 秒后恢复轮播。遥控器支持按角或按元调价，保存已发布菜价后回到原菜品。核价弹窗支持上下滚动。",
   "publishedAt": "2026-12-24"
 }

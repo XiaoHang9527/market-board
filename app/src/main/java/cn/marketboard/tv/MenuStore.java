@@ -358,11 +358,22 @@ final class MenuStore {
         }
     }
 
+    private static final String PRICE_PATTERN = "(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?";
+
+    static String adjustedPrice(String price, int cents) {
+        if (!price.matches(PRICE_PATTERN)) throw new IllegalArgumentException("请先填好价格，最多两位小数。");
+        java.math.BigDecimal result = new java.math.BigDecimal(price).add(java.math.BigDecimal.valueOf(cents, 2));
+        if (result.signum() < 0 || result.compareTo(java.math.BigDecimal.valueOf(1000)) >= 0) {
+            throw new IllegalArgumentException("价格范围为 0 到 999.99 元。");
+        }
+        return result.stripTrailingZeros().toPlainString();
+    }
+
     private static void validateItem(Item item) {
         if (!isValidName(item.name)) {
             throw new IllegalArgumentException("菜名请填 1 到 12 个字。");
         }
-        if (!item.price.matches("(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?")) {
+        if (!item.price.matches(PRICE_PATTERN)) {
             throw new IllegalArgumentException("请检查「" + item.name + "」的价格，最多两位小数。");
         }
         if (!Arrays.asList(UNITS).contains(item.unit)) {

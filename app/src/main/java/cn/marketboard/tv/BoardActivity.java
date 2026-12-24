@@ -40,6 +40,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -85,10 +86,10 @@ public final class BoardActivity extends Activity {
     private static final int SEPARATOR = Color.rgb(226, 222, 205);
     private static final int MUTED = Color.rgb(159, 183, 168);
     private static final long RECIPE_INTERVAL_MS = 12_000;
-    private static final long PRICE_INTERVAL_MS = 10_000;
-    private static final long TICKER_INTERVAL_MS = 6_000;
+    private static final int[] SPLIT_SECONDS = {7, 10, 15};
+    private static final int[] TICKER_SECONDS = {4, 6, 9};
+    private static final long MANUAL_PAGE_MS = 15_000;
     private static final long BACK_EXIT_INTERVAL_MS = 2_000;
-    private static final int TICKER_ITEMS_PER_PAGE = 3;
     private static final int TICKER_HEIGHT = 96;
     private static final int HEADER_HEIGHT = 74;
     private static final int SPLIT_HEADER_TOP = 54;
@@ -126,6 +127,13 @@ public final class BoardActivity extends Activity {
     private final Map<String, Boolean> playlistBaseline = new HashMap<>();
     private List<MenuStore.Item> tickerItems = Collections.emptyList();
     private boolean availableFirst;
+    private boolean splitAvailableFirst;
+    private int priceSpeed;
+    private long manualPageUntil;
+    private List<Integer> tickerEnds = Collections.emptyList();
+    private int[] tickerWidths = new int[0];
+    private TextView priceHeading;
+    private TextView priceHint;
     private final Runnable advancePrices = this::advancePricePage;
     private final ExecutorService imageLoader = Executors.newSingleThreadExecutor();
     private final ExecutorService localMediaWorker = Executors.newSingleThreadExecutor();
@@ -282,6 +290,8 @@ public final class BoardActivity extends Activity {
         DisplayMetrics display = getResources().getDisplayMetrics();
         scale = Math.min(display.widthPixels / 1920f, display.heightPixels / 1080f);
         availableFirst = getPreferences(MODE_PRIVATE).getBoolean("ticker_available_first", true);
+        splitAvailableFirst = getPreferences(MODE_PRIVATE).getBoolean("split_available_first", false);
+        priceSpeed = Math.max(0, Math.min(2, getPreferences(MODE_PRIVATE).getInt("price_speed", 1)));
         buildBoard();
     }
 
@@ -461,8 +471,12 @@ public final class BoardActivity extends Activity {
 
         LinearLayout heading = row();
         heading.setGravity(Gravity.CENTER_VERTICAL);
-        heading.addView(text("今日菜价", 54, INK, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        priceStatus = text("", 23, INK, false);
+        priceHeading = text("今日菜价", 50, INK, true);
+        priceHeading.setSingleLine();
+        heading.addView(priceHeading);
+        heading.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        priceStatus = text("", 22, INK, false);
+        priceStatus.setSingleLine();
         heading.addView(priceStatus);
         prices.addView(heading, new LinearLayout.LayoutParams(-1, -2));
 
@@ -566,7 +580,8 @@ public final class BoardActivity extends Activity {
         LinearLayout.LayoutParams bottomArea = new LinearLayout.LayoutParams(-1, px(64));
         bottomArea.topMargin = px(16);
         root.addView(bottom, bottomArea);
-        bottom.addView(text("新鲜看得见 · 价格公道", 26, MUTED, false),
+        priceHint = text("新鲜看得见 · 价格公道", 26, MUTED, false);
+        bottom.addView(priceHint,
                 new LinearLayout.LayoutParams(0, -2, 1f));
         playbackButton = ghostAction("播放视频", this::switchPlaybackFromHome, false);
         bottom.addView(playbackButton, new LinearLayout.LayoutParams(px(144), px(54)));
@@ -612,6 +627,17 @@ public final class BoardActivity extends Activity {
 
         priceTicker = row();
         priceTicker.setGravity(Gravity.CENTER_VERTICAL);
+        priceTicker.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (r - l > 0 && r - l != oldR - oldL) {
+                view.post(() -> {
+                    if (fullscreenLayout && !isDestroyed()) {
+                        groupTicker();
+                        renderPriceTicker();
+                        schedulePricePage();
+                    }
+                });
+            }
+        });
         fullscreenBottom.addView(priceTicker, new LinearLayout.LayoutParams(0, -1, 1f));
         fullscreenPlaybackButton = ghostAction("播放视频", this::switchPlaybackFromHome, true);
         LinearLayout.LayoutParams playbackArea = new LinearLayout.LayoutParams(px(144), px(60));
@@ -659,6 +685,7 @@ public final class BoardActivity extends Activity {
         if (fullscreenLayout == fullscreen) return;
         boolean layoutButtonFocused = (fullscreen ? enterFullscreenButton : leaveFullscreenButton).isFocused();
         fullscreenLayout = fullscreen;
+        manualPageUntil = 0;
         backExitDeadline = 0;
         regularBoard.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
         fullscreenBottom.setVisibility(fullscreen ? View.VISIBLE : View.GONE);
@@ -716,18 +743,17 @@ public final class BoardActivity extends Activity {
         displayedDay = day;
         showClock();
         displayedPrices = MenuStore.lastPublished(menu);
-        tickerItems = displayedPrices == null ? Collections.emptyList() : new ArrayList<>(displayedPrices.items);
-        if (availableFirst && !tickerItems.isEmpty()) {
-            Collections.sort(tickerItems, (left, right) -> Integer.compare(tickerOrder(left), tickerOrder(right)));
-        }
-        pricePages = displayedPrices == null ? null : new PricePages(displayedPrices.items);
+        tickerItems = displayedPrices == null ? Collections.emptyList()
+                : PricePages.ordered(displayedPrices.items, availableFirst);
+        groupTicker();
+        pricePages = displayedPrices == null ? null
+                : new PricePages(PricePages.ordered(displayedPrices.items, splitAvailableFirst));
         if (pricePages != null && pricePage >= pricePages.count()) {
             pricePage = 0;
         }
         renderFeatured();
         renderPricePage();
         if (fullscreenLayout) {
-            tickerPage = Math.min(tickerPage, tickerPageCount() - 1);
             renderPriceTicker();
         }
         schedulePricePage();
@@ -785,16 +811,47 @@ public final class BoardActivity extends Activity {
         handler.postDelayed(clearLinkFeedback, 6000);
     }
 
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (boardVisible && hasWindowFocus() && boardShell != null) {
+            boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            if (down && key != KeyEvent.KEYCODE_BACK) backExitDeadline = 0;
+            if (key == KeyEvent.KEYCODE_MENU) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openManagement();
+                return true;
+            }
+            int direction = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_PAGE_UP ? -1
+                    : key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_PAGE_DOWN ? 1 : 0;
+            if (direction != 0 && currentPriceCount() > 1) {
+                if (down && event.getRepeatCount() == 0) {
+                    manualPageUntil = SystemClock.uptimeMillis() + MANUAL_PAGE_MS;
+                    movePrices(direction);
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private int currentPriceCount() {
+        return fullscreenLayout ? tickerPageCount() : pricePages == null ? 0 : pricePages.count();
+    }
+
     private void advancePricePage() {
+        manualPageUntil = 0;
+        movePrices(1);
+    }
+
+    private void movePrices(int direction) {
         if (!MenuStore.today().equals(displayedDay)) {
             showPrices();
             return;
         }
         if (fullscreenLayout) {
-            tickerPage = (tickerPage + 1) % tickerPageCount();
+            tickerPage = PricePages.step(tickerPage, direction, tickerPageCount());
             renderPriceTicker();
         } else if (pricePages != null) {
-            pricePage = (pricePage + 1) % pricePages.count();
+            pricePage = PricePages.step(pricePage, direction, pricePages.count());
             renderPricePage();
         }
         schedulePricePage();
@@ -802,22 +859,39 @@ public final class BoardActivity extends Activity {
 
     private void schedulePricePage() {
         handler.removeCallbacks(advancePrices);
-        if (!boardVisible || !hasWindowFocus()) return;
-        if (fullscreenLayout) {
-            if (tickerPageCount() > 1) handler.postDelayed(advancePrices, TICKER_INTERVAL_MS);
-        } else if (pricePages != null && pricePages.count() > 1) {
-            handler.postDelayed(advancePrices, PRICE_INTERVAL_MS);
-        }
-    }
-
-    private static int tickerOrder(MenuStore.Item item) {
-        if (item.soldOut) return 2;
-        return item.featured ? 0 : 1;
+        if (!boardVisible || !hasWindowFocus() || currentPriceCount() <= 1) return;
+        int seconds = fullscreenLayout ? TICKER_SECONDS[priceSpeed] : SPLIT_SECONDS[priceSpeed];
+        long hold = manualPageUntil - SystemClock.uptimeMillis();
+        handler.postDelayed(advancePrices, Math.max(hold, seconds * 1000L));
     }
 
     private int tickerPageCount() {
-        int count = displayedPrices == null ? 0 : displayedPrices.items.size();
-        return Math.max(1, (count + TICKER_ITEMS_PER_PAGE - 1) / TICKER_ITEMS_PER_PAGE);
+        return Math.max(1, tickerEnds.size());
+    }
+
+    private int labelWidth(android.graphics.Paint paint, String label, int size, boolean bold) {
+        paint.setTextSize(px(size));
+        paint.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
+        return (int) Math.ceil(paint.measureText(label));
+    }
+
+    private void groupTicker() {
+        int available = priceTicker.getWidth();
+        if (available <= 0) available = px(1328);
+        android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        tickerWidths = new int[tickerItems.size()];
+        for (int i = 0; i < tickerItems.size(); i++) {
+            MenuStore.Item item = tickerItems.get(i);
+            boolean featured = item.featured && !item.soldOut;
+            int name = labelWidth(paint, (featured ? "★ " : "") + item.name, 30, featured);
+            int amount = item.soldOut ? labelWidth(paint, "售罄", 30, true)
+                    : labelWidth(paint, item.price, 38, true) + px(6)
+                    + labelWidth(paint, "元/" + item.unit, 24, false);
+            // Include both insets, name gap, divider and a small allowance for font rounding.
+            tickerWidths[i] = name + amount + px(44);
+        }
+        tickerEnds = PricePages.tickerEnds(tickerWidths, available);
+        tickerPage = Math.min(tickerPage, tickerPageCount() - 1);
     }
 
     private void renderPriceTicker() {
@@ -830,13 +904,13 @@ public final class BoardActivity extends Activity {
 
         String time = displayedPrices.updatedAt;
         fullscreenPriceTime.setText("菜价更新 · " + displayedPrices.date
-                + (time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]") ? " " + time : ""));
+                + (time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]") ? " " + time : "")
+                + (tickerPageCount() > 1 ? "    ·    第 " + (tickerPage + 1) + " / " + tickerPageCount() + " 组  ↑↓ 翻价" : ""));
         fullscreenPriceTime.setVisibility(View.VISIBLE);
 
         List<MenuStore.Item> items = tickerItems;
-        int pages = tickerPageCount();
-        int first = tickerPage * items.size() / pages;
-        int end = (tickerPage + 1) * items.size() / pages;
+        int first = tickerPage == 0 ? 0 : tickerEnds.get(tickerPage - 1);
+        int end = tickerEnds.get(tickerPage);
         for (int index = first; index < end; index++) {
             if (index > first) {
                 View separator = new View(this);
@@ -867,13 +941,18 @@ public final class BoardActivity extends Activity {
                 unitArea.setMarginStart(px(6));
                 cell.addView(unit, unitArea);
             }
-            priceTicker.addView(cell, new LinearLayout.LayoutParams(0, -1, 1f));
+            int width = end - first == 1 ? 0 : tickerWidths[index] - px(2);
+            priceTicker.addView(cell, new LinearLayout.LayoutParams(width, -1, 1f));
         }
         fadeIn(priceTicker);
     }
 
     private void renderPricePage() {
         priceRows.removeAllViews();
+        boolean today = displayedPrices == null || displayedDay.equals(displayedPrices.date);
+        priceHeading.setText(today ? "今日菜价" : "摊位菜价");
+        priceHint.setText(pricePages != null && pricePages.count() > 1
+                ? "↑ ↓ 翻看菜价  ·  15 秒后自动轮播" : "新鲜看得见 · 价格公道");
         if (pricePages == null) {
             priceStatus.setText("");
             LinearLayout notice = column();
@@ -896,10 +975,10 @@ public final class BoardActivity extends Activity {
             meta.append("第 ").append(pricePage + 1).append(" / ").append(pages).append(" 页 · ");
         }
         meta.append("共 ").append(pricePages.total()).append(" 样");
-        if (!displayedPrices.updatedAt.isEmpty()) {
+        if (!today || !displayedPrices.updatedAt.isEmpty()) {
             meta.append(" · ");
-            if (!displayedDay.equals(displayedPrices.date)) {
-                meta.append(friendlyDay(displayedPrices.date)).append(' ');
+            if (!today) {
+                meta.append(displayedPrices.date).append(' ');
             }
             meta.append(displayedPrices.updatedAt).append(" 更新");
         }
@@ -915,9 +994,7 @@ public final class BoardActivity extends Activity {
                 featured.setPadding(0, 0, px(12), 0);
                 line.addView(featured);
             }
-            TextView name = text(item.name, 42, INK, true);
-            name.setSingleLine();
-            name.setEllipsize(TextUtils.TruncateAt.END);
+            TextView name = fittedName(item.name, 42, INK);
             line.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
             if (item.soldOut) {
                 line.addView(text("售罄", 38, ORANGE, true));
@@ -936,6 +1013,19 @@ public final class BoardActivity extends Activity {
         fadeIn(priceRows);
     }
 
+    private TextView fittedName(String value, int size, int color) {
+        TextView name = text(value, size, color, true);
+        name.setSingleLine();
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        float natural = name.getPaint().measureText(value);
+        name.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (natural <= 0 || r <= l || r - l == oldR - oldL) return;
+            float ratio = Math.min(1f, (r - l - px(6)) / natural);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.max(px(20), px(size) * ratio));
+        });
+        return name;
+    }
+
     private void fadeIn(View view) {
         view.animate().cancel();
         view.setAlpha(0f);
@@ -949,16 +1039,14 @@ public final class BoardActivity extends Activity {
             return;
         }
         featuredBar.setVisibility(View.VISIBLE);
-        featuredBar.addView(text("今日主推", 26, AMBER, true));
+        featuredBar.addView(text(displayedDay.equals(displayedPrices.date) ? "今日主推" : "摊主推荐", 26, AMBER, true));
         for (MenuStore.Item item : pricePages.featured()) {
             LinearLayout cell = row();
             cell.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams cellArea = new LinearLayout.LayoutParams(0, -1, 1f);
             cellArea.leftMargin = px(30);
             featuredBar.addView(cell, cellArea);
-            TextView name = text(item.name, 30, PAPER, true);
-            name.setSingleLine();
-            name.setEllipsize(TextUtils.TruncateAt.END);
+            TextView name = fittedName(item.name, 30, PAPER);
             cell.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
             cell.addView(text(item.price, 30, AMBER, true));
             cell.addView(text(" 元/" + item.unit, 21, MUTED, false));
@@ -1301,6 +1389,52 @@ public final class BoardActivity extends Activity {
         }
     }
 
+    private void openPriceOptions() {
+        String[] labels = {
+                "分栏列表 · " + (splitAvailableFirst ? "在售主推优先" : "按录入顺序"),
+                "全屏顺序 · " + (availableFirst ? "在售主推优先" : "按录入顺序"),
+                "换页速度 · 分栏 " + SPLIT_SECONDS[priceSpeed] + " 秒，全屏 " + TICKER_SECONDS[priceSpeed] + " 秒"
+        };
+        AlertDialog options = new AlertDialog.Builder(this)
+                .setTitle("菜价展示 · 首页按 ↑ ↓ 翻页")
+                .setItems(labels, (dialog, which) -> {
+                    if (which == 2) {
+                        choosePriceSpeed();
+                        return;
+                    }
+                    boolean split = which == 0;
+                    boolean enabled = split ? !splitAvailableFirst : !availableFirst;
+                    if (split) splitAvailableFirst = enabled;
+                    else availableFirst = enabled;
+                    getPreferences(MODE_PRIVATE).edit()
+                            .putBoolean(split ? "split_available_first" : "ticker_available_first", enabled).apply();
+                    manualPageUntil = 0;
+                    tickerPage = 0;
+                    pricePage = 0;
+                    showPrices();
+                    toast((split ? "分栏" : "全屏") + (enabled ? "优先展示在售主推，售罄排最后" : "按录入顺序展示"));
+                }).setNegativeButton("返回", null).create();
+        present(options);
+    }
+
+    private void choosePriceSpeed() {
+        String[] choices = {"快速", "标准", "慢速"};
+        for (int i = 0; i < choices.length; i++) {
+            choices[i] += " · 分栏 " + SPLIT_SECONDS[i] + " 秒，全屏 " + TICKER_SECONDS[i] + " 秒";
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("菜价自动换页")
+                .setSingleChoiceItems(choices, priceSpeed, (choice, index) -> {
+                    priceSpeed = index;
+                    getPreferences(MODE_PRIVATE).edit().putInt("price_speed", index).apply();
+                    manualPageUntil = 0;
+                    choice.dismiss();
+                    schedulePricePage();
+                    toast(choices[index]);
+                }).setNegativeButton("取消", null).create();
+        present(dialog);
+        dialog.getListView().setSelection(priceSpeed);
+    }
+
     /** 改价、选菜谱、检查更新和开摊核价都收在管理菜单。 */
     private void openManagement() {
         MenuStore.Menu menu = store.snapshot();
@@ -1337,14 +1471,8 @@ public final class BoardActivity extends Activity {
             if (pendingUpdate == null) checkForUpdate(false);
             else showUpdateStatus();
         });
-        labels.add("全屏菜价 · " + (availableFirst ? "在售主推优先" : "按录入顺序"));
-        actions.add(() -> {
-            availableFirst = !availableFirst;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("ticker_available_first", availableFirst).apply();
-            tickerPage = 0;
-            showPrices();
-            toast(availableFirst ? "在售主推优先，售罄排在最后" : "按录入顺序展示菜价");
-        });
+        labels.add("菜价展示与翻页");
+        actions.add(this::openPriceOptions);
         labels.add("备份与恢复");
         actions.add(this::openBackupHelp);
         if (menu.beforeImport != null) {
@@ -1720,11 +1848,28 @@ public final class BoardActivity extends Activity {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
     }
 
+    private void watchConversion(AlertDialog dialog, String title, CancellationSignal cancel) {
+        handler.postDelayed(new Runnable() {
+            private VideoStore.Progress last;
+
+            @Override public void run() {
+                if (!dialog.isShowing() || cancel.isCanceled() || localMediaOperation != cancel) return;
+                VideoStore.Progress progress = videos.localProgress();
+                if (last != progress) {
+                    dialog.setTitle(progress == null ? title : progress.message);
+                    last = progress;
+                }
+                handler.postDelayed(this, 750);
+            }
+        }, 750);
+    }
+
     private void importLocalMedia(List<LocalMediaFolder.Entry> chosen, boolean playAfterSave) {
         if (localMediaOperation != null || chosen.isEmpty()) return;
         CancellationSignal cancel = new CancellationSignal();
         localMediaOperation = cancel;
         AlertDialog progress = showLocalMediaProgress("导入到轮播库", "正在准备…", cancel);
+        watchConversion(progress, "导入到轮播库", cancel);
         ContentResolver resolver = getContentResolver();
         localMediaWorker.execute(() -> {
             int saved = 0;
@@ -1780,6 +1925,15 @@ public final class BoardActivity extends Activity {
         });
     }
 
+    private String playbackRow(VideoStore.Clip clip) {
+        boolean current = clip.id.equals(playingClip);
+        String detail = current ? videoPlayer.diagnostics() : recentPlayback.get(clip.id);
+        if (current && videos.isConvertingVideo()) detail += "\n正在同时转码，完成后可再对比掉帧率";
+        String error = videos.playbackError(clip.id);
+        return (current ? "正在播放 · " : "") + clip.title + "\n" + (detail == null ? "本次尚未播放" : detail)
+                + (error == null ? "" : "\n" + error);
+    }
+
     private void showPlaybackReport() {
         VideoStore.State state = videos.snapshot();
         List<VideoStore.Clip> movies = new ArrayList<>();
@@ -1787,24 +1941,46 @@ public final class BoardActivity extends Activity {
         for (VideoStore.Clip clip : state.clips) {
             if (clip.image) continue;
             movies.add(clip);
-            String detail = clip.id.equals(playingClip) ? videoPlayer.diagnostics() : recentPlayback.get(clip.id);
-            String error = state.playbackErrors.get(clip.id);
-            rows.add(clip.title + "\n" + (detail == null ? "本次尚未播放" : detail)
-                    + (error == null ? "" : "\n" + error));
+            rows.add(playbackRow(clip));
         }
         if (movies.isEmpty()) {
             showMessageDialog("播放诊断", "当前轮播库只有图片。");
             return;
         }
-        present(new AlertDialog.Builder(this).setTitle("播放诊断 · 选视频可生成流畅版")
-                .setItems(rows.toArray(new String[0]), (dialog, index) -> {
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, rows) {
+            @Override public View getView(int position, View recycled, android.view.ViewGroup parent) {
+                TextView row = (TextView) super.getView(position, recycled, parent);
+                row.setSingleLine(false);
+                row.setPadding(px(22), px(12), px(22), px(12));
+                row.getLayoutParams().height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+                return row;
+            }
+        };
+        AlertDialog report = new AlertDialog.Builder(this).setTitle("播放诊断 · 选视频可生成流畅版")
+                .setAdapter(adapter, (dialog, index) -> {
                     VideoStore.Clip clip = movies.get(index);
                     present(new AlertDialog.Builder(this).setTitle("生成流畅版")
                             .setMessage(clip.title + "\n将另存一份最高 720p 的视频，占用一个轮播位置。完成后可勾选播放。")
                             .setNegativeButton("取消", null)
                             .setPositiveButton("生成", (ignored, which) -> makeSmoothCopy(clip)).create());
                 })
-                .setNegativeButton("返回", null).create());
+                .setNegativeButton("返回", null).create();
+        present(report);
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!report.isShowing() || isDestroyed() || isFinishing()) return;
+                boolean changed = false;
+                for (int i = 0; i < movies.size(); i++) {
+                    String row = playbackRow(movies.get(i));
+                    if (!row.equals(rows.get(i))) {
+                        rows.set(i, row);
+                        changed = true;
+                    }
+                }
+                if (changed) adapter.notifyDataSetChanged();
+                handler.postDelayed(this, 2000);
+            }
+        }, 2000);
     }
 
     private void makeSmoothCopy(VideoStore.Clip clip) {
@@ -1815,6 +1991,7 @@ public final class BoardActivity extends Activity {
         CancellationSignal cancel = new CancellationSignal();
         localMediaOperation = cancel;
         AlertDialog progress = showLocalMediaProgress("生成流畅版", clip.title, cancel);
+        watchConversion(progress, "生成流畅版", cancel);
         localMediaWorker.execute(() -> {
             String failure = null;
             try {
@@ -2791,7 +2968,20 @@ public final class BoardActivity extends Activity {
                 .setCustomTitle(title)
                 .setView(content)
                 .create();
-        dialog.setOnShowListener(ignored -> primary.requestFocus());
+        // The action row keeps focus while up/down scrolls every line, including long price checks.
+        dialog.setOnKeyListener((ignored, key, event) -> {
+            if (key != KeyEvent.KEYCODE_DPAD_UP && key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                scroll.scrollBy(0, (key == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1) * px(54));
+            }
+            return true;
+        });
+        dialog.setOnShowListener(ignored -> {
+            primary.requestFocus();
+            scroll.post(() -> {
+                if (scroll.canScrollVertically(1)) title.append("  ·  ↑ ↓ 查看更多");
+            });
+        });
         dialog.setOnDismissListener(ignored -> {
             if (priceDialog == dialog) {
                 priceDialog = null;
@@ -2921,6 +3111,11 @@ public final class BoardActivity extends Activity {
         box.setText(recipe.name + " · " + recipe.cookingLabel());
         box.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(23));
         box.setTag(recipe.name);
+        styleCheckBox(box);
+        return box;
+    }
+
+    private void styleCheckBox(CheckBox box) {
         box.setPadding(px(10), 0, px(8), 0);
         StateListDrawable background = new StateListDrawable();
         GradientDrawable focused = card(AMBER, 10);
@@ -2932,7 +3127,6 @@ public final class BoardActivity extends Activity {
                 {android.R.attr.state_focused}, {}}, new int[]{INK, PAPER}));
         box.setButtonTintList(new ColorStateList(new int[][]{
                 {android.R.attr.state_focused}, {}}, new int[]{INK, Color.rgb(207, 224, 210)}));
-        return box;
     }
 
     private static String roleName(Recipe.Role role) {
@@ -2946,13 +3140,14 @@ public final class BoardActivity extends Activity {
     }
 
     private void openRemoteEditor() {
-        openRemoteGroups(store.snapshot());
+        openRemoteGroups(0);
     }
 
-    private void openRemoteGroups(MenuStore.Menu menu) {
+    private void openRemoteGroups(int selectedGroup) {
+        MenuStore.Menu menu = store.snapshot();
         int count = menu.items.size();
         if (count <= REMOTE_GROUP_SIZE) {
-            openRemoteItems(menu, 0, count);
+            openRemoteItems(menu, 0);
             return;
         }
         String[] groups = new String[(count + REMOTE_GROUP_SIZE - 1) / REMOTE_GROUP_SIZE];
@@ -2963,25 +3158,53 @@ public final class BoardActivity extends Activity {
                     + menu.items.get(start).name + " 至 " + menu.items.get(end - 1).name;
         }
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择菜品范围")
-                .setItems(groups, (picked, group) -> openRemoteItems(menu,
-                        group * REMOTE_GROUP_SIZE, Math.min((group + 1) * REMOTE_GROUP_SIZE, count)))
+                .setItems(groups, (picked, group) -> openRemoteItems(menu, group * REMOTE_GROUP_SIZE))
                 .setNegativeButton("返回", null).create();
         present(dialog);
+        dialog.getListView().setSelection(Math.min(selectedGroup, groups.length - 1));
     }
 
-    private void openRemoteItems(MenuStore.Menu menu, int start, int end) {
+    private void resumeRemoteItems(String name) {
+        if (!boardVisible || isFinishing() || isDestroyed()) return;
+        MenuStore.Menu menu = store.snapshot();
+        for (int i = 0; i < menu.items.size(); i++) {
+            if (menu.items.get(i).name.equals(name)) {
+                openRemoteItems(menu, i);
+                return;
+            }
+        }
+        openRemoteGroups(0);
+    }
+
+    private void openRemoteItems(MenuStore.Menu menu, int selected) {
+        int group = selected / REMOTE_GROUP_SIZE;
+        int start = group * REMOTE_GROUP_SIZE;
+        int end = Math.min(start + REMOTE_GROUP_SIZE, menu.items.size());
         String[] labels = new String[end - start];
         for (int index = 0; index < labels.length; index++) {
             MenuStore.Item item = menu.items.get(start + index);
             labels[index] = item.name + "  " + item.price + " 元/" + item.unit
                     + (item.soldOut ? "  ·  售罄" : "");
         }
+        Runnable back = () -> {
+            if (boardVisible && menu.items.size() > REMOTE_GROUP_SIZE) openRemoteGroups(group);
+        };
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择要改价的菜")
                 .setItems(labels, (picked, index) -> editRemoteRow(menu, start + index))
-                .setNegativeButton("返回", (picked, button) -> {
-                    if (menu.items.size() > REMOTE_GROUP_SIZE) openRemoteGroups(menu);
-                }).create();
+                .setNegativeButton("返回", (picked, button) -> back.run())
+                .setOnCancelListener(ignored -> back.run()).create();
         present(dialog);
+        dialog.getListView().setSelection(selected - start);
+    }
+
+    private void adjustRemotePrice(EditText field, int cents) {
+        try {
+            String value = MenuStore.adjustedPrice(field.getText().toString(), cents);
+            field.setText(value);
+            field.setSelection(value.length());
+        } catch (IllegalArgumentException error) {
+            toast(error.getMessage());
+        }
     }
 
     private void editRemoteRow(MenuStore.Menu menu, int index) {
@@ -2993,6 +3216,8 @@ public final class BoardActivity extends Activity {
         price.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         price.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
         price.setText(item.price);
+        price.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(40));
+        price.setTextColor(PAPER);
         price.setSelectAllOnFocus(true);
         price.setContentDescription("价格，元每" + item.unit);
         price.setId(View.generateViewId());
@@ -3002,21 +3227,48 @@ public final class BoardActivity extends Activity {
         sold.setChecked(item.soldOut);
         sold.setId(View.generateViewId());
         sold.setFocusable(true);
-        sold.setNextFocusUpId(price.getId());
+        styleCheckBox(sold);
+        LinearLayout changes = row();
+        int[] steps = {-100, -10, 10, 100};
+        String[] labels = {"−1 元", "−1 角", "+1 角", "+1 元"};
+        Button[] buttons = new Button[steps.length];
+        for (int i = 0; i < steps.length; i++) {
+            int delta = steps[i];
+            Button button = action(labels[i], () -> adjustRemotePrice(price, delta));
+            buttons[i] = button;
+            button.setId(View.generateViewId());
+            button.setSingleLine();
+            button.setNextFocusUpId(price.getId());
+            button.setNextFocusDownId(sold.getId());
+            button.setOnFocusChangeListener((view, focused) -> {
+                if (focused) sold.setNextFocusUpId(view.getId());
+            });
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, px(60), 1f);
+            if (i > 0) cell.leftMargin = px(12);
+            changes.addView(button, cell);
+        }
+        content.addView(changes);
+        sold.setNextFocusUpId(buttons[2].getId());
         content.addView(sold);
         price.setOnKeyListener((view, key, event) -> {
             if (key == KeyEvent.KEYCODE_DPAD_DOWN && event.getAction() == KeyEvent.ACTION_DOWN) {
-                return sold.requestFocus();
+                return buttons[2].requestFocus();
             }
             return false;
         });
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(item.name + " · 元/" + item.unit).setView(content)
-                .setNegativeButton("取消", null)
+                .setTitle(item.name + " · 原价 " + item.price + " 元/" + item.unit).setView(content)
+                .setNegativeButton("取消", (ignored, which) -> resumeRemoteItems(item.name))
+                .setOnCancelListener(ignored -> resumeRemoteItems(item.name))
                 .setPositiveButton(menu.isPublished() ? "保存" : "保存草稿", null).create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+        }
         dialog.setOnShowListener(ignored -> {
+            price.requestFocus();
             Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             save.setNextFocusUpId(sold.getId());
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setNextFocusUpId(sold.getId());
             sold.setNextFocusDownId(save.getId());
             save.setOnClickListener(view -> {
                 List<MenuStore.Item> items = new ArrayList<>(menu.items);
@@ -3024,7 +3276,9 @@ public final class BoardActivity extends Activity {
                         item.unit, sold.isChecked(), item.featured));
                 if (saveFromRemote(menu.revision, items, menu.recipes, false, null)) {
                     dialog.dismiss();
-                    offerPublish(store.snapshot());
+                    MenuStore.Menu saved = store.snapshot();
+                    if (saved.isPublished()) resumeRemoteItems(item.name);
+                    else offerPublish(saved);
                 }
             });
         });
@@ -3092,7 +3346,7 @@ public final class BoardActivity extends Activity {
         return shape;
     }
 
-    /** 页脚按钮沿用原配色，聚焦时用描边区分当前选项。 */
+    /** 整块高亮，方便在摊位外看清遥控器焦点。 */
     private Button ghostAction(String title, Runnable run, boolean onWhite) {
         Button button = new Button(this);
         button.setText(title);
@@ -3101,15 +3355,15 @@ public final class BoardActivity extends Activity {
         button.setPadding(0, 0, 0, 0);
         int surface = onWhite ? Color.rgb(236, 243, 239) : Color.rgb(30, 69, 54);
         GradientDrawable normal = card(surface, 12);
-        GradientDrawable focused = card(onWhite ? Color.rgb(255, 239, 209) : surface, 12);
-        focused.setStroke(px(2), onWhite ? ORANGE : AMBER);
+        GradientDrawable focused = card(AMBER, 12);
+        focused.setStroke(px(3), onWhite ? ORANGE : Color.rgb(255, 236, 190));
         StateListDrawable background = new StateListDrawable();
         background.addState(new int[]{android.R.attr.state_focused}, focused);
         background.addState(new int[]{}, normal);
         button.setBackground(background);
         button.setTextColor(new ColorStateList(new int[][]{
                 {android.R.attr.state_focused}, {}},
-                new int[]{onWhite ? INK : AMBER, onWhite ? INK : MUTED}));
+                new int[]{INK, onWhite ? INK : MUTED}));
         button.setOnClickListener(view -> run.run());
         return button;
     }
